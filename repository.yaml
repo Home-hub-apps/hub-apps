@@ -1,0 +1,5 @@
+# Root of the public App repository the hubs install from. CI stages hub/app/ here as
+# hub_agent/ with its built dist/; the image is built and pushed by that repository's own
+# workflow (decision 0020).
+name: Home hub Apps
+maintainer: ops

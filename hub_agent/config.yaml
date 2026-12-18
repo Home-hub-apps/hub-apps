@@ -1,0 +1,58 @@
+# The hub agent App. Permissions follow docs/reference/design/hub-fleet-design.md and
+# docs/decisions/0001-ha-plan3.md. Keep the slug short: with the repository prefix the
+# full slug must stay under 60 characters (Supervisor caps it; test/manifest.test.ts checks).
+# `name` and `description` are what people see; the slug, the image and the package keep their
+# neutral names (rule 1; the slug fixes the App's data folder). Name: the founder's choice of
+# 15 Dec 2026 (#629), neutral until counsel clears another; a later name changes this line and its test.
+name: Home hub agent
+version: "0.1.0"
+slug: hub_agent
+description: Connects this hub to the home service and reports its status.
+arch:
+  - aarch64
+  - amd64
+# Prebuilt, public, multi-architecture (aarch64 and amd64) image, built only by CI in the
+# App repository (decision 0020). Hubs never build. The Supervisor adds `:<version>` as the
+# tag, so `version` above is the only source of the tag. No `{arch}`.
+startup: application
+boot: auto
+# Supervisor API, reached over SUPERVISOR_SOCKET, never through Core. Reads only: /info and
+# /addons/self/info (the Supervisor's App bypass) and /host/info (`default`). Not `backup`
+# (its path match covers download, restore and delete) and not `manager` (other Apps, host,
+# OS, network): Security on #480. Updates belong to the updater App (#44), not this one.
+hassio_api: true
+hassio_role: default
+# Core API at admin level. Add `homeassistant_api_role: admin` once a released Supervisor
+# accepts it (Plan 3 WP3.6), in the same change as Ops' reviewed edit to the allowed keys of
+# infra/app-repo/tools/check-apps.mjs, which refuses it today (#122); leave `homeassistant_api_proxy` and `supervisor_api_tcp`
+# unset until every pinned hub version supports them (0001, rules 4 and 5).
+homeassistant_api: true
+# Deliberately absent: admin, full_access, docker_api, host_network, privileged.
+# The hub's private key stays out of every backup (Security on #479, condition 6 (i)): a
+# backup that leaves the box no longer carries a key that can connect as this hub. A
+# restored hub makes a new key and is registered again (hub/own-hub-install.md, Part 5).
+backup_exclude:
+  - identity/*
+options:
+  hub_id: ""
+  device_certificate: ""
+  log_level: info
+  unlisted_safety_sensors: true
+  cloud_endpoint: ""
+  allow_actions: false
+schema:
+  hub_id: "str?"
+  # Public, so not a password field. The private key stays in /data and is never sent
+  # anywhere; backups leave it out (backup_exclude above, #479).
+  device_certificate: "str?"
+  log_level: "list(debug|info|warning|error)?"
+  # Record 0034: set false if the check on box one finds a phone-app entity outside the
+  # entity registry.
+  unlisted_safety_sensors: "bool?"
+  # Record 0047: the device broker's host name for the account (port 8883). Empty: the App
+  # connects nowhere and writes what it would send to its log.
+  cloud_endpoint: "str?"
+  # Record 0096 and Security on #603: may this hub act in the home (today only one fixed
+  # notification inside Home Assistant)? Off by default; turned on by hand on the bench box
+  # only. The cloud cannot turn it on.
+  allow_actions: "bool?"

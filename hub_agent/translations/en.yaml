@@ -1,0 +1,28 @@
+configuration:
+  hub_id:
+    name: Hub ID
+    description: Set at bench provisioning. Leave empty on a test install.
+  device_certificate:
+    name: Device certificate
+    description: >-
+      Set at bench provisioning. Paste the certificate the cloud signed for this hub's
+      request (the App log prints the request on first start).
+  log_level:
+    name: Log level
+    description: How much the agent writes to its log.
+  unlisted_safety_sensors:
+    name: Leak and smoke sensors set up by hand
+    description: >-
+      Report leak, smoke, carbon monoxide and gas sensors that Home Assistant does not list
+      in its entity registry (set up in YAML without a unique ID). Leave on unless told
+      otherwise.
+  cloud_endpoint:
+    name: Cloud endpoint
+    description: >-
+      Set at bench provisioning: the host name the hub connects to, nothing else. Empty
+      means the hub connects nowhere and only writes to its log.
+  allow_actions:
+    name: Allow actions
+    description: >-
+      Let the home service ask this hub to do one thing in Home Assistant: show a fixed
+      notification. Off unless you turn it on. Leave off on any hub that is not the bench box.
