@@ -5,7 +5,7 @@
 # neutral names (rule 1; the slug fixes the App's data folder). Name: the founder's choice of
 # 15 Dec 2026 (#629), neutral until counsel clears another; a later name changes this line and its test.
 name: Home hub agent
-version: "0.1.0"
+version: "0.1.1"
 slug: hub_agent
 description: Connects this hub to the home service and reports its status.
 arch:
