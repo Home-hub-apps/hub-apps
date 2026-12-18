@@ -118,7 +118,41 @@ var HUB_READ_COMMANDS = [
 ];
 var HUB_FEATURES = ["context.read", "context.read.wide", "entity.act"];
 var HUB_ACTION_COMMANDS = ["notification.create", "entity.act"];
-var HUB_COMMANDS = [...HUB_READ_COMMANDS, ...HUB_ACTION_COMMANDS];
+var HUB_MAINTENANCE_COMMANDS = [
+  "agent.update",
+  "agent.restart",
+  "core.restart",
+  "core.update",
+  "supervisor.update"
+];
+var HUB_MAINTENANCE_SLICE_1 = Object.freeze([
+  "agent.update",
+  "agent.restart",
+  "core.restart"
+]);
+var HUB_MAINTENANCE_UPDATES = [
+  "agent.update",
+  "core.update",
+  "supervisor.update"
+];
+var HUB_MAINTENANCE_LATEST = "latest";
+var HUB_MAINTENANCE_PART = Object.freeze({
+  "agent.update": "agent",
+  "core.update": "core",
+  "supervisor.update": "supervisor"
+});
+var HUB_MAINTENANCE_APPROVAL = /^apr-m-[A-Za-z0-9_-]{8,58}$/;
+var HUB_MAINTENANCE_LIMITS = Object.freeze({
+  /** A maintenance command lives at most this long (shorter than other commands). */
+  lifetimeMs: 5 * 6e4,
+  /** A hub starts at most one maintenance command in this time, whatever its kind. */
+  minGapMs: 10 * 6e4
+});
+var HUB_COMMANDS = [
+  ...HUB_READ_COMMANDS,
+  ...HUB_ACTION_COMMANDS,
+  ...HUB_MAINTENANCE_COMMANDS
+];
 var HUB_NOTIFICATION_MESSAGES = ["link-check"];
 var HUB_ACT_INTENTS = [
   "turn_on",
@@ -164,7 +198,17 @@ var HUB_COMMAND_ERRORS = [
    * assistant, not of a kind the verb allows, a covering whose class is not a window shade, or
    * not there at all. Nothing ran.
    */
-  "not-allowed"
+  "not-allowed",
+  /** Maintenance (record 0168): an update or a restart is already running on the hub. */
+  "busy",
+  /** Maintenance: an update while the cloud's `hold` is on. */
+  "held",
+  /** Maintenance: the target is older than what runs. */
+  "downgrade",
+  /** Maintenance: the target is not the version the hub is offered, or it cannot tell. */
+  "version-not-available",
+  /** Maintenance: the target is what already runs. Nothing ran. */
+  "not-needed"
 ];
 var HUB_COMMAND_MAX_LIFETIME_MS = 10 * 6e4;
 var HUB_COMMAND_MAX_SKEW_MS = 2 * 6e4;
@@ -204,7 +248,24 @@ var HUB_HOME_EVENT_TYPES = ["entity", "devices"];
 var HUB_SYSTEM_EVENT_TYPES = ["boot", "update", "reset"];
 var HUB_ASSIGNMENT_MAX = 1e9;
 var HUB_ASSIGNMENT_MAX_STEP = 16;
-var isHubActionCommand = (request) => !HUB_READ_COMMANDS.includes(request.name);
+var isHubMaintenanceCommand = (request) => HUB_MAINTENANCE_COMMANDS.includes(request.name);
+var isHubActionCommand = (request) => !HUB_READ_COMMANDS.includes(request.name) && !isHubMaintenanceCommand(request);
+var HUB_MAINTENANCE_STATES = ["started", "waiting-health", "done", "failed"];
+var HUB_MAINTENANCE_REASONS = [
+  /** The platform refused or failed the call (its text never leaves the hub). */
+  "platform-refused",
+  /** The core's own configuration check refused a restart. */
+  "config-invalid",
+  /** The backup before an update failed, so nothing was updated. */
+  "backup-failed",
+  "no-space",
+  /** What was restarted or updated did not come back healthy in time. */
+  "not-back",
+  /** The platform rolled the core back to the version before (its own health check). */
+  "rolled-back",
+  /** The hub's App started again and found the version it had before: the update did not land. */
+  "update-failed"
+];
 var HubWireError = class extends Error {
   constructor(channel, reason, rule) {
     super(`Hub wire: ${channel} message refused (${reason})`);
@@ -527,13 +588,17 @@ function parseHubReported(value) {
       "update",
       "reset",
       "features",
-      "reportEveryS"
+      "reportEveryS",
+      "maintenance",
+      "maintenanceKinds"
     ],
     // Every key that may be null, and the three objects that hold nothing but such keys; and
     // the two keys of docs/decisions/0110, which an older build does not send.
     [
       "features",
       "reportEveryS",
+      "maintenance",
+      "maintenanceKinds",
       "versions",
       "supervisorLatest",
       "pluginsBehind",
@@ -635,8 +700,42 @@ function parseHubReported(value) {
     }),
     // Only when sent, so a report from an older build reads back as the same text.
     ...o.features === void 0 || o.features === null ? {} : { features: features(c, o.features) },
-    ...o.reportEveryS === void 0 || o.reportEveryS === null ? {} : { reportEveryS: reportEvery(c, o.reportEveryS) }
+    ...o.reportEveryS === void 0 || o.reportEveryS === null ? {} : { reportEveryS: reportEvery(c, o.reportEveryS) },
+    // Record 0168: only when sent, as above; a null is kept, a missing key stays missing.
+    ...o.maintenance === void 0 ? {} : { maintenance: orNull(o.maintenance, (v) => maintenanceState(c, v)) },
+    ...o.maintenanceKinds === void 0 || o.maintenanceKinds === null ? {} : { maintenanceKinds: maintenanceKinds(c, o.maintenanceKinds) }
   };
+}
+function maintenanceState(c, value) {
+  const m = obj(
+    c,
+    value,
+    "maintenance",
+    ["commandId", "name", "state", "from", "to", "reason", "at"],
+    // The state-document store removes a null: a restart's `from` and `to`, and a reason
+    // before a failure, arrive missing (issue #849).
+    ["from", "to", "reason"]
+  );
+  return {
+    commandId: str(c, m.commandId, "maintenance.commandId", RE.id),
+    name: oneOf(c, m.name, "maintenance.name", HUB_MAINTENANCE_COMMANDS),
+    state: oneOf(c, m.state, "maintenance.state", HUB_MAINTENANCE_STATES),
+    from: orNull(m.from, (v) => str(c, v, "maintenance.from", RE.version)),
+    to: orNull(m.to, (v) => str(c, v, "maintenance.to", RE.version)),
+    reason: orNull(m.reason, (v) => oneOf(c, v, "maintenance.reason", HUB_MAINTENANCE_REASONS)),
+    at: iso(c, m.at, "maintenance.at")
+  };
+}
+function maintenanceKinds(c, value) {
+  const items = list(
+    c,
+    value,
+    "maintenanceKinds",
+    HUB_MAINTENANCE_COMMANDS.length,
+    (item, p) => oneOf(c, item, p, HUB_MAINTENANCE_COMMANDS)
+  );
+  if (new Set(items).size !== items.length) fail(c, "maintenanceKinds has an item twice");
+  return items;
 }
 function features(c, value) {
   const items = list(
@@ -870,8 +969,8 @@ function contextReadArgs(value) {
     ...has("wide") && { wide: true }
   };
 }
-function contextKinds(wide2) {
-  return wide2 ? [...HUB_DEVICE_KINDS, ...HUB_CONTEXT_WIDE_KINDS] : HUB_DEVICE_KINDS;
+function contextKinds(wide) {
+  return wide ? [...HUB_DEVICE_KINDS, ...HUB_CONTEXT_WIDE_KINDS] : HUB_DEVICE_KINDS;
 }
 function limitOf(c, value) {
   const n = int(c, value, "args.limit", HUB_CONTEXT_LIMITS.limitMax);
@@ -900,8 +999,8 @@ var ATTR_RANGE = {
   device_class: "word"
 };
 var HUB_CONTEXT_TEXT_ATTRS = Object.keys(ATTR_RANGE).filter((key) => ATTR_RANGE[key] === "text");
-function allowedAttrs(kind, wide2) {
-  const extra = wide2 ? HUB_CONTEXT_WIDE_ATTRS_BY_KIND[kind] ?? [] : [];
+function allowedAttrs(kind, wide) {
+  const extra = wide ? HUB_CONTEXT_WIDE_ATTRS_BY_KIND[kind] ?? [] : [];
   if (WIDE_ONLY_ATTRS.includes(kind)) return extra;
   return [...HUB_CONTEXT_ATTRS, ...extra];
 }
@@ -931,10 +1030,10 @@ function attrs(c, value, path, allowed) {
   }
   return out;
 }
-function contextEntity(c, value, path, wide2) {
+function contextEntity(c, value, path, wide) {
   const keys = ["id", "name", "kind", "area", "state", "unit", "attrs", "available", "changedAt"];
   const o = obj(c, value, path, keys);
-  const kinds = contextKinds(wide2);
+  const kinds = contextKinds(wide);
   const named = entityId(c, o.id, join(path, "id"), kinds);
   const kind = oneOf(c, o.kind, join(path, "kind"), kinds);
   if (kind !== named.kind) fail(c, `${join(path, "kind")} is not the kind its id names`);
@@ -951,7 +1050,7 @@ function contextEntity(c, value, path, wide2) {
     area: orNull(o.area, (v) => str(c, v, join(path, "area"), RE.areaId)),
     state,
     unit: orNull(o.unit, (v) => str(c, v, join(path, "unit"), RE.unit)),
-    attrs: attrs(c, o.attrs, join(path, "attrs"), allowedAttrs(kind, wide2)),
+    attrs: attrs(c, o.attrs, join(path, "attrs"), allowedAttrs(kind, wide)),
     available: bool(c, o.available, join(path, "available")),
     changedAt: orNull(o.changedAt, (v) => iso(c, v, join(path, "changedAt")))
   };
@@ -959,13 +1058,13 @@ function contextEntity(c, value, path, wide2) {
 function contextResult(c, value) {
   const L = HUB_CONTEXT_LIMITS;
   const r = obj(c, value, "result", ["entities", "areas", "next", "total", "wide"]);
-  const wide2 = bool(c, r.wide, "result.wide");
+  const wide = bool(c, r.wide, "result.wide");
   const entities = list(
     c,
     r.entities,
     "result.entities",
     L.limitMax,
-    (item, p) => contextEntity(c, item, p, wide2)
+    (item, p) => contextEntity(c, item, p, wide)
   );
   for (let i = 1; i < entities.length; i++)
     if (!(entities[i - 1].id < entities[i].id))
@@ -982,13 +1081,22 @@ function contextResult(c, value) {
   const used = new Set(entities.flatMap((e) => e.area === null ? [] : [e.area]));
   for (const id of used) if (!areaIds.has(id)) fail(c, "result.areas is missing an area used");
   if (used.size !== areaIds.size) fail(c, "result.areas names an area not used");
-  const next = orNull(r.next, (v) => entityId(c, v, "result.next", contextKinds(wide2)).id);
+  const next = orNull(r.next, (v) => entityId(c, v, "result.next", contextKinds(wide)).id);
   const last = entities.at(-1);
   if (next !== null && (!last || next !== last.id))
     fail(c, "result.next is not the last id of the page");
   const total = int(c, r.total, "result.total", L.totalMax);
   if (total < entities.length) fail(c, "result.total is less than the page");
-  return { entities, areas, next, total, wide: wide2 };
+  return { entities, areas, next, total, wide };
+}
+function maintenanceArgs(c, name, value, path) {
+  if (!HUB_MAINTENANCE_UPDATES.includes(name)) {
+    obj(c, value, path, []);
+    return {};
+  }
+  const a = obj(c, value, path, ["to"]);
+  const to = a.to === HUB_MAINTENANCE_LATEST ? HUB_MAINTENANCE_LATEST : str(c, a.to, join(path, "to"), RE.version);
+  return { to };
 }
 function parseHubCommandRequest(value) {
   const c = "command";
@@ -1030,6 +1138,16 @@ function parseHubCommandRequest(value) {
     return head(name);
   }
   for (const key of action) if (!Object.hasOwn(o, key)) fail(c, `${key} is missing`);
+  if (HUB_MAINTENANCE_COMMANDS.includes(name)) {
+    if (lifetime > HUB_MAINTENANCE_LIMITS.lifetimeMs)
+      fail(c, "expiresAt is too long after issuedAt");
+    const m = name;
+    return {
+      ...head(m),
+      approvalId: str(c, o.approvalId, "approvalId", HUB_MAINTENANCE_APPROVAL),
+      args: maintenanceArgs(c, m, o.args, "args")
+    };
+  }
   const approvalId = str(c, o.approvalId, "approvalId", RE.id);
   const actionName = name;
   return {
@@ -1135,6 +1253,23 @@ function parseHubCommandReply(value) {
       }
     };
   }
+  if (HUB_MAINTENANCE_COMMANDS.includes(name)) {
+    const r = obj(c, o.result, "result", ["accepted", "approvalId", "to"]);
+    if (r.accepted !== true) fail(c, "result.accepted is not true");
+    const isUpdate = HUB_MAINTENANCE_UPDATES.includes(name);
+    const to = orNull(r.to, (v) => str(c, v, "result.to", RE.version));
+    if (isUpdate !== (to !== null)) fail(c, "result.to does not fit the command");
+    return {
+      ...base,
+      name,
+      ok,
+      result: {
+        accepted: true,
+        approvalId: str(c, r.approvalId, "result.approvalId", HUB_MAINTENANCE_APPROVAL),
+        to
+      }
+    };
+  }
   if (name === "reset") {
     const r = obj(c, o.result, "result", ["accepted"]);
     if (r.accepted !== true) fail(c, "result.accepted is not true");
@@ -1163,11 +1298,32 @@ function decodeHubMessage(channel, wireText) {
   }
   return PARSERS[channel](value);
 }
-function encodeHubMessage(channel, message) {
-  const wireText = JSON.stringify(PARSERS[channel](message));
+function encodeHubMessage(channel, message2) {
+  const wireText = JSON.stringify(PARSERS[channel](message2));
   if (byteLength(wireText) > HUB_WIRE_LIMITS.bytes[channel])
     fail(channel, "message is over the size limit", "too-large");
   return wireText;
+}
+function versionParts(version) {
+  const digits = /^\d+(?:\.\d+)*/.exec(version)[0];
+  const tag = /^[.-]?([a-z]+)(\d*)$/.exec(version.slice(digits.length));
+  return {
+    numbers: digits.split(".").map(Number),
+    word: tag ? tag[1] : "",
+    count: tag && tag[2] ? Number(tag[2]) : 0
+  };
+}
+function versionOrder(a, b) {
+  const x = versionParts(a);
+  const y = versionParts(b);
+  for (let i = 0; i < Math.max(x.numbers.length, y.numbers.length); i++) {
+    const d = (x.numbers[i] ?? 0) - (y.numbers[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  if (x.word === y.word) return x.count - y.count;
+  if (x.word === "") return 1;
+  if (y.word === "") return -1;
+  return null;
 }
 function assignmentChange(held, desired, cleanToAssign) {
   if (desired.n === held.n) return desired.assigned === held.assigned ? "same" : "stale";
@@ -1177,10 +1333,10 @@ function assignmentChange(held, desired, cleanToAssign) {
   return "newer";
 }
 function hubContextPage(all, areaNames, args, hub) {
-  const wide2 = args.wide === true && hub.wideOn === true && hub.now.getTime() < Date.parse(HUB_BENCH_WIDE_UNTIL);
+  const wide = args.wide === true && hub.wideOn === true && hub.now.getTime() < Date.parse(HUB_BENCH_WIDE_UNTIL);
   const narrowed = (e) => (!args.ids || args.ids.includes(e.id)) && (!args.kinds || args.kinds.includes(e.kind)) && (!args.areas || e.area !== null && args.areas.includes(e.area));
-  const matching = all.filter((e) => wide2 || !HUB_CONTEXT_WIDE_KINDS.includes(e.kind)).map((e) => {
-    const allowed = allowedAttrs(e.kind, wide2);
+  const matching = all.filter((e) => wide || !HUB_CONTEXT_WIDE_KINDS.includes(e.kind)).map((e) => {
+    const allowed = allowedAttrs(e.kind, wide);
     const kept = Object.entries(e.attrs).filter(([key]) => allowed.includes(key));
     return kept.length === Object.keys(e.attrs).length ? e : { ...e, attrs: Object.fromEntries(kept) };
   }).filter(narrowed).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -1206,7 +1362,7 @@ function hubContextPage(all, areaNames, args, hub) {
     areas,
     next: more && page.length > 0 ? page.at(-1).id : null,
     total: Math.min(matching.length, HUB_CONTEXT_LIMITS.totalMax),
-    wide: wide2
+    wide
   };
 }
 function roundHubCoordinate(degrees) {
@@ -1233,6 +1389,32 @@ function hubActReplyFits(request, result) {
   const a = request.args;
   return result.approvalId === request.approvalId && result.intent === a.intent && JSON.stringify(result.slots) === JSON.stringify(a.slots) && result.results.length === a.ids.length && result.results.every((r, i) => r.id === a.ids[i]);
 }
+function maintenanceRefusal(request, gate, now) {
+  if (!(gate.maintenanceOn ?? []).includes(request.name)) return "not-ready";
+  if (!gate.approvalUsed) return "not-ready";
+  if (gate.approvalUsed(request.approvalId)) return "approval-used";
+  if (gate.maintenanceIdle !== true) return "busy";
+  const isUpdate = HUB_MAINTENANCE_UPDATES.includes(request.name);
+  if (isUpdate && gate.updatesHeld !== false) return "held";
+  if (gate.lastMaintenanceAt) {
+    const since = now - gate.lastMaintenanceAt.getTime();
+    if (since < HUB_MAINTENANCE_LIMITS.minGapMs) return "too-soon";
+  }
+  return null;
+}
+function hubMaintenanceTarget(to, versions) {
+  const { installed, offered } = versions;
+  if (installed === null || offered === null) return { ok: false, error: "version-not-available" };
+  const target = to === HUB_MAINTENANCE_LATEST ? offered : to;
+  if (target !== offered) return { ok: false, error: "version-not-available" };
+  if (!RE.version.test(target) || !RE.version.test(installed))
+    return { ok: false, error: "version-not-available" };
+  const order2 = versionOrder(target, installed);
+  if (order2 === null) return { ok: false, error: "version-not-available" };
+  if (order2 < 0) return { ok: false, error: "downgrade" };
+  if (order2 === 0) return { ok: false, error: "not-needed" };
+  return { ok: true, to: target };
+}
 function commandRefusal(request, gate) {
   if (request.hubId !== gate.hubId) return "wrong-hub";
   if (request.assignment !== gate.held.n) return "wrong-assignment";
@@ -1256,6 +1438,7 @@ function commandRefusal(request, gate) {
     }
     if (reads >= HUB_CONTEXT_LIMITS.readsPerMinute) return "too-soon";
   }
+  if (isHubMaintenanceCommand(request)) return maintenanceRefusal(request, gate, now);
   if (isHubActionCommand(request)) {
     if (!gate.held.assigned) return "not-assigned";
     if (request.name === "entity.act" && gate.entityActOn !== true) return "not-ready";
@@ -1267,6 +1450,1005 @@ function commandRefusal(request, gate) {
   }
   return null;
 }
+
+// src/cloud/maintenance.ts
+var MAINTENANCE_SLICE_2_ON = false;
+function maintenanceKindsOn() {
+  return HUB_MAINTENANCE_COMMANDS.filter(
+    (k) => HUB_MAINTENANCE_SLICE_1.includes(k) || MAINTENANCE_SLICE_2_ON
+  );
+}
+var MAINTENANCE_WAIT = Object.freeze({
+  /** Core must be connected again this soon after a `core.restart` started (record 0168 §4). */
+  coreBackMs: 10 * 6e4,
+  /** No verdict this long after the start: `failed`/`not-back` (record 0168 §4). */
+  verdictMs: 60 * 6e4,
+  /** The longest the hub waits on Core's answer to `update.install` (record 0168 §4). */
+  installCallMs: 30 * 6e4,
+  /** The longest the hub waits on Core's answer to `homeassistant.restart`. */
+  restartCallMs: 6e4,
+  /** How long the accepted reply may take to leave before the call is made anyway. */
+  replySentMs: 1e4,
+  /** How often an open record is checked again. */
+  checkEveryMs: 2e4,
+  /** At most one refresh of the offer in this time (Security on #849, condition 5). */
+  refreshGapMs: 10 * 6e4,
+  /** After a refresh, the offer is read again this often, for at most `refreshWaitMs`. */
+  refreshPollMs: 3e3,
+  refreshWaitMs: 9e4
+});
+var isOpen = (r) => !!r && (r.state === "started" || r.state === "waiting-health");
+function toWire(r) {
+  const { commandId, name, state, from, to, reason, at } = r;
+  return { commandId, name, state, from, to, reason, at };
+}
+function verdict(r, f, nowMs) {
+  if (!isOpen(r)) return null;
+  switch (r.name) {
+    case "agent.update":
+      if (r.to !== null && f.agentVersion === r.to) return { state: "done" };
+      if (f.boot !== r.boot && f.agentVersion !== null && f.agentVersion === r.from && f.supervisorBusy === false)
+        return { state: "failed", reason: "update-failed" };
+      break;
+    case "agent.restart":
+      if (f.boot !== r.boot) return { state: "done" };
+      break;
+    case "core.restart": {
+      const called = r.state === "waiting-health";
+      const dropped = f.coreDroppedMs !== null && f.coreDroppedMs >= r.startedMs;
+      const since = dropped ? f.coreDroppedMs : r.startedMs;
+      if (called && (dropped || f.boot !== r.boot) && f.coreConnectedMs !== null && f.coreConnectedMs > since)
+        return f.coreConnectedMs - r.startedMs <= MAINTENANCE_WAIT.coreBackMs ? { state: "done" } : { state: "failed", reason: "not-back" };
+      if (nowMs - r.startedMs > MAINTENANCE_WAIT.coreBackMs)
+        return { state: "failed", reason: "not-back" };
+      break;
+    }
+    default:
+      break;
+  }
+  if (nowMs - r.startedMs >= MAINTENANCE_WAIT.verdictMs)
+    return { state: "failed", reason: "not-back" };
+  return null;
+}
+function isMaintenanceRecord(x) {
+  if (typeof x !== "object" || x === null) return false;
+  const r = x;
+  const strOrNull = (v) => v === null || typeof v === "string";
+  const words = HUB_MAINTENANCE_COMMANDS.includes(r.name) && HUB_MAINTENANCE_STATES.includes(r.state);
+  if (!words) return false;
+  if (!strOrNull(r.from) || !strOrNull(r.to) || !strOrNull(r.reason)) return false;
+  const texts = [r.commandId, r.at, r.boot].every((v) => typeof v === "string");
+  return texts && typeof r.startedMs === "number" && Number.isFinite(r.startedMs);
+}
+
+// src/commands/act-table.ts
+var ACT_SERVICES = Object.freeze({
+  "light:turn_on": Object.freeze({ domain: "light", service: "turn_on", slot: null }),
+  "light:turn_off": Object.freeze({ domain: "light", service: "turn_off", slot: null }),
+  "light:set_brightness": Object.freeze({
+    domain: "light",
+    service: "turn_on",
+    slot: "brightness_pct"
+  }),
+  "switch:turn_on": Object.freeze({ domain: "switch", service: "turn_on", slot: null }),
+  "switch:turn_off": Object.freeze({ domain: "switch", service: "turn_off", slot: null }),
+  "fan:turn_on": Object.freeze({ domain: "fan", service: "turn_on", slot: null }),
+  "fan:turn_off": Object.freeze({ domain: "fan", service: "turn_off", slot: null }),
+  "fan:set_percentage": Object.freeze({
+    domain: "fan",
+    service: "set_percentage",
+    slot: "percentage"
+  }),
+  "cover:open": Object.freeze({ domain: "cover", service: "open_cover", slot: null }),
+  "cover:close": Object.freeze({ domain: "cover", service: "close_cover", slot: null }),
+  "cover:set_position": Object.freeze({
+    domain: "cover",
+    service: "set_cover_position",
+    slot: "position"
+  }),
+  "cover:stop": Object.freeze({ domain: "cover", service: "stop_cover", slot: null })
+});
+var ENTITY_ID = /^([a-z_]{1,32})\.[a-z0-9_]{1,64}$/;
+function isActValue(v) {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 100;
+}
+function actStep(intent, entityId2, slots) {
+  const m = ENTITY_ID.exec(entityId2);
+  if (!m) return null;
+  const key = `${m[1]}:${intent}`;
+  if (!Object.hasOwn(ACT_SERVICES, key)) return null;
+  const row = ACT_SERVICES[key];
+  const given = Object.keys(slots);
+  if (row.slot === null) {
+    if (given.length) return null;
+    return Object.freeze({ key, entityId: entityId2, value: null });
+  }
+  if (given.length !== 1 || given[0] !== row.slot) return null;
+  const v = slots[row.slot];
+  if (!isActValue(v)) return null;
+  return Object.freeze({ key, entityId: entityId2, value: v });
+}
+
+// src/errors.ts
+function className(err) {
+  if (err instanceof Error) return /^[A-Za-z0-9_$]{1,60}$/.test(err.name) ? err.name : "Error";
+  return "error";
+}
+function describeError(err) {
+  const e = err;
+  if (typeof e?.status === "number" && Number.isInteger(e.status)) return `HTTP ${e.status}`;
+  if (typeof e?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(e.code)) return e.code;
+  return className(err);
+}
+function describeBug(err) {
+  const name = className(err);
+  if (!(err instanceof Error) || typeof err.stack !== "string") return name;
+  const head = String(err);
+  const frames = err.stack.startsWith(head) ? err.stack.slice(head.length) : "";
+  const m = /^\s+at (?:([A-Za-z0-9_$.<>[\] ]{1,80}) \()?(?:[^\s()]*[/\\])?([A-Za-z0-9_.-]{1,80}):(\d{1,7}):(\d{1,7})\)?$/m.exec(
+    frames
+  );
+  if (!m) return name;
+  return `${name} at ${m[1] ? `${m[1]} ` : ""}${m[2]}:${m[3]}:${m[4]}`;
+}
+
+// src/core/http.ts
+import { request as httpRequest } from "http";
+import { EventEmitter } from "events";
+
+// src/core/ws-codec.ts
+import { createHash, randomBytes } from "crypto";
+var OP = { cont: 0, text: 1, binary: 2, close: 8, ping: 9, pong: 10 };
+var GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+function acceptKey(key) {
+  return createHash("sha1").update(key + GUID).digest("base64");
+}
+function newKey() {
+  return randomBytes(16).toString("base64");
+}
+function encodeFrame(opcode, payload, mask) {
+  const len = payload.length;
+  const lenBytes = len < 126 ? 0 : len < 65536 ? 2 : 8;
+  const head = Buffer.alloc(2 + lenBytes + (mask ? 4 : 0));
+  head[0] = 128 | opcode;
+  head[1] = (mask ? 128 : 0) | (lenBytes === 0 ? len : lenBytes === 2 ? 126 : 127);
+  if (lenBytes === 2) head.writeUInt16BE(len, 2);
+  if (lenBytes === 8) head.writeBigUInt64BE(BigInt(len), 2);
+  if (!mask) return Buffer.concat([head, payload]);
+  const key = randomBytes(4);
+  key.copy(head, 2 + lenBytes);
+  const body = Buffer.from(payload);
+  for (let i = 0; i < body.length; i++) body[i] = body[i] ^ key[i % 4];
+  return Buffer.concat([head, body]);
+}
+var MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+var FrameTooLargeError = class extends Error {
+};
+var FrameDecoder = class {
+  constructor(maxBytes = MAX_MESSAGE_BYTES) {
+    this.maxBytes = maxBytes;
+  }
+  maxBytes;
+  buf = Buffer.alloc(0);
+  partial;
+  /** Throws FrameTooLargeError as soon as a header or the fragments so far pass the limit. */
+  push(chunk) {
+    this.buf = Buffer.concat([this.buf, chunk]);
+    const out = [];
+    for (; ; ) {
+      if (this.buf.length < 2) break;
+      const b0 = this.buf[0];
+      const b1 = this.buf[1];
+      let len = b1 & 127;
+      let off = 2;
+      if (len === 126) {
+        if (this.buf.length < 4) break;
+        len = this.buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (this.buf.length < 10) break;
+        const big = this.buf.readBigUInt64BE(2);
+        if (big > BigInt(this.maxBytes)) throw new FrameTooLargeError("websocket: frame too large");
+        len = Number(big);
+        off = 10;
+      }
+      const opcode = b0 & 15;
+      const sofar = opcode === OP.cont ? this.partial?.size ?? 0 : 0;
+      if (sofar + len > this.maxBytes) throw new FrameTooLargeError("websocket: message too large");
+      const masked = (b1 & 128) !== 0;
+      const keyOff = off;
+      if (masked) off += 4;
+      if (this.buf.length < off + len) break;
+      const payload = Buffer.from(this.buf.subarray(off, off + len));
+      if (masked) {
+        for (let i = 0; i < payload.length; i++)
+          payload[i] = payload[i] ^ this.buf[keyOff + i % 4];
+      }
+      this.buf = this.buf.subarray(off + len);
+      const fin = (b0 & 128) !== 0;
+      if (opcode >= 8) {
+        out.push({ opcode, payload });
+      } else if (opcode === OP.cont) {
+        if (!this.partial) throw new Error("websocket: continuation without a start frame");
+        this.partial.parts.push(payload);
+        this.partial.size += payload.length;
+        if (fin) {
+          out.push({ opcode: this.partial.opcode, payload: Buffer.concat(this.partial.parts) });
+          this.partial = void 0;
+        }
+      } else if (fin) {
+        out.push({ opcode, payload });
+      } else {
+        this.partial = { opcode, parts: [payload], size: payload.length };
+      }
+    }
+    return out;
+  }
+};
+
+// src/core/http.ts
+var HttpStatusError = class extends Error {
+  constructor(status, path) {
+    super(`HTTP ${status} on ${path}`);
+    this.status = status;
+    this.path = path;
+  }
+  status;
+  path;
+};
+function httpCall(target, method, path, body, timeoutMs = 1e4) {
+  return new Promise((resolve, reject) => {
+    const payload = body === void 0 ? void 0 : Buffer.from(JSON.stringify(body));
+    const req = httpRequest(
+      {
+        ...target.socketPath ? { socketPath: target.socketPath } : { host: target.host, port: target.port },
+        method,
+        path,
+        headers: {
+          ...target.token ? { authorization: `Bearer ${target.token}` } : {},
+          ...payload ? { "content-type": "application/json", "content-length": payload.length } : {}
+        },
+        timeout: timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on(
+          "end",
+          () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") })
+        );
+        res.on("error", reject);
+      }
+    );
+    req.on(
+      "timeout",
+      () => req.destroy(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }))
+    );
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+async function getJson(target, path) {
+  const res = await httpCall(target, "GET", path);
+  if (res.status !== 200) throw new HttpStatusError(res.status, path);
+  return JSON.parse(res.body);
+}
+var CLOSE_PROTOCOL_ERROR = 1002;
+var CLOSE_TOO_BIG = 1009;
+var WsConnection = class extends EventEmitter {
+  constructor(socket, opts = {}) {
+    super();
+    this.socket = socket;
+    this.closeTimeoutMs = opts.closeTimeoutMs ?? 2e3;
+    const decoder = new FrameDecoder(opts.maxMessageBytes);
+    socket.on("data", (chunk) => {
+      let messages;
+      try {
+        messages = decoder.push(chunk);
+      } catch (err) {
+        const code = err instanceof FrameTooLargeError ? CLOSE_TOO_BIG : CLOSE_PROTOCOL_ERROR;
+        this.open = false;
+        const body = Buffer.alloc(2);
+        body.writeUInt16BE(code);
+        try {
+          socket.write(encodeFrame(OP.close, body, true));
+        } catch {
+        }
+        socket.destroy();
+        return;
+      }
+      for (const m of messages) {
+        if (m.opcode === OP.text) this.deliver(m.payload.toString("utf8"));
+        else if (m.opcode === OP.ping) socket.write(encodeFrame(OP.pong, m.payload, true));
+        else if (m.opcode === OP.close) this.close();
+      }
+    });
+    socket.on("close", () => {
+      this.open = false;
+      if (this.closeTimer) clearTimeout(this.closeTimer);
+      this.emit("close");
+    });
+    socket.on("error", () => socket.destroy());
+  }
+  socket;
+  open = true;
+  handler;
+  held = [];
+  closeTimer;
+  closeTimeoutMs;
+  /** Called with whatever a message handler threw. */
+  onError = () => {
+  };
+  deliver(text2) {
+    if (!this.handler) {
+      this.held.push(text2);
+      return;
+    }
+    try {
+      this.handler(text2);
+    } catch (err) {
+      this.onError(err);
+    }
+  }
+  onMessage(handler) {
+    this.handler = handler;
+    for (const text2 of this.held.splice(0)) this.deliver(text2);
+  }
+  get isOpen() {
+    return this.open;
+  }
+  send(text2) {
+    if (!this.open) throw new Error("websocket closed");
+    this.socket.write(encodeFrame(OP.text, Buffer.from(text2, "utf8"), true));
+  }
+  /**
+   * Sends the close frame and FIN, then waits for the peer to hang up, but only for
+   * closeTimeoutMs: a peer that never does would otherwise hold close() forever (#64).
+   */
+  close() {
+    if (this.open) {
+      this.open = false;
+      try {
+        this.socket.write(encodeFrame(OP.close, Buffer.alloc(0), true));
+      } catch {
+      }
+      this.socket.end();
+      this.closeTimer = setTimeout(() => this.socket.destroy(), this.closeTimeoutMs);
+      this.closeTimer.unref();
+    }
+  }
+  /** Drops the connection at once, without the closing handshake. */
+  destroy() {
+    this.open = false;
+    this.socket.destroy();
+  }
+  /** Hands over bytes that arrived with the upgrade response. */
+  feed(head) {
+    if (head.length) this.socket.emit("data", head);
+  }
+};
+function openWebSocket(target, path, timeoutMs = 1e4, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const key = newKey();
+    const req = httpRequest({
+      ...target.socketPath ? { socketPath: target.socketPath } : { host: target.host, port: target.port },
+      path,
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": key
+      },
+      timeout: timeoutMs
+    });
+    req.on("upgrade", (res, socket, head) => {
+      if (res.headers["sec-websocket-accept"] !== acceptKey(key)) {
+        socket.destroy();
+        reject(new Error("websocket: bad accept key"));
+        return;
+      }
+      socket.setTimeout(0);
+      const ws = new WsConnection(socket, opts);
+      ws.feed(head);
+      resolve(ws);
+    });
+    req.on("response", (res) => {
+      res.resume();
+      reject(new HttpStatusError(res.statusCode ?? 0, path));
+    });
+    req.on(
+      "timeout",
+      () => req.destroy(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }))
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+// src/core/transport.ts
+import { existsSync } from "fs";
+function candidates(env, exists = existsSync) {
+  const out = [];
+  const direct = env.HOMEASSISTANT_API_SOCKET;
+  if (direct && exists(direct)) {
+    out.push({
+      kind: "direct-socket",
+      socketPath: direct,
+      host: "localhost",
+      port: 80,
+      restBase: "/api",
+      wsPath: "/api/websocket"
+    });
+  }
+  if (env.SUPERVISOR_SOCKET) {
+    out.push({
+      kind: "proxy-socket",
+      socketPath: env.SUPERVISOR_SOCKET,
+      host: "localhost",
+      port: 80,
+      restBase: "/core/api",
+      wsPath: "/core/websocket"
+    });
+  }
+  if (env.SUPERVISOR_TOKEN) {
+    out.push({
+      kind: "proxy-tcp",
+      host: env.SUPERVISOR_HOST ?? "supervisor",
+      port: Number(env.SUPERVISOR_PORT ?? 80),
+      restBase: "/core/api",
+      wsPath: "/core/websocket",
+      token: env.SUPERVISOR_TOKEN
+    });
+  }
+  return out;
+}
+function isUnreachable(err) {
+  const code = err?.code;
+  return code === "ECONNREFUSED" || code === "ENOENT" || code === "ENOTSOCK" || code === "ENOTFOUND";
+}
+
+// src/core/adapter.ts
+var CoreUnavailableError = class extends Error {
+};
+var CoreAuthError = class extends Error {
+};
+var CoreCallError = class extends Error {
+};
+var UPDATE_ENTITY = /^update\.[a-z0-9_]{1,200}$/;
+var MAINTENANCE_CALL_MS = Object.freeze({ install: 30 * 6e4, restart: 6e4 });
+var ADMIN_PROBE = { method: "POST", path: "/template", body: { template: "ok" } };
+var describe = describeError;
+var CoreAdapter = class {
+  constructor(opts) {
+    this.opts = opts;
+  }
+  opts;
+  async connect() {
+    const list2 = candidates(this.opts.env, this.opts.exists);
+    if (list2.length === 0) {
+      throw new CoreUnavailableError(
+        "no way to reach Core: none of HOMEASSISTANT_API_SOCKET, SUPERVISOR_SOCKET, SUPERVISOR_TOKEN"
+      );
+    }
+    let last;
+    for (const ep of list2) {
+      try {
+        return await this.open(ep);
+      } catch (err) {
+        if (ep.kind === "direct-socket" && !isUnreachable(err)) {
+          this.opts.log?.(`core: ${ep.kind} failed before auth_ok (${describe(err)}), trying next`);
+        } else if (isUnreachable(err)) {
+          this.opts.log?.(`core: ${ep.kind} unreachable (${describe(err)}), trying next`);
+        } else {
+          throw err;
+        }
+        last = err;
+      }
+    }
+    throw new CoreUnavailableError(`core unreachable on every transport: ${describe(last)}`);
+  }
+  async open(ep) {
+    const timeoutMs = this.opts.timeoutMs ?? 1e4;
+    let ws;
+    try {
+      ws = await openWebSocket(ep, ep.wsPath, timeoutMs, {
+        closeTimeoutMs: this.opts.closeTimeoutMs,
+        maxMessageBytes: this.opts.maxMessageBytes
+      });
+    } catch (err) {
+      if (err instanceof HttpStatusError && err.status === 502)
+        throw new CoreUnavailableError(`${ep.kind}: proxy says Core is unavailable`);
+      throw err;
+    }
+    try {
+      const inbox = new Inbox(ws, timeoutMs);
+      const coreVersion = await handshake(ws, inbox, ep);
+      const access = await probeAccess(ep, timeoutMs, this.opts.log);
+      return new WsSession(ws, inbox, ep.kind, coreVersion, access, {
+        timeoutMs,
+        pingEveryMs: this.opts.pingEveryMs ?? 3e4,
+        pingTimeoutMs: this.opts.pingTimeoutMs ?? 1e4,
+        log: this.opts.log ?? (() => {
+        })
+      });
+    } catch (err) {
+      ws.destroy();
+      throw err;
+    }
+  }
+};
+async function handshake(ws, inbox, ep) {
+  let msg = await inbox.next();
+  if (msg.type === "auth_required") {
+    ws.send(JSON.stringify({ type: "auth", access_token: ep.token ?? "" }));
+    msg = await inbox.next();
+  }
+  if (msg.type === "auth_ok") return String(msg.ha_version ?? "unknown");
+  if (msg.type === "auth_invalid") throw new CoreAuthError(`${ep.kind}: ${String(msg.message)}`);
+  throw new Error(`${ep.kind}: unexpected handshake message ${String(msg.type)}`);
+}
+async function probeAccess(ep, timeoutMs, log2) {
+  try {
+    const basic = await httpCall(ep, "GET", `${ep.restBase}/`, void 0, timeoutMs);
+    if (basic.status === 401 || basic.status === 403) return "none";
+    if (basic.status !== 200) throw new HttpStatusError(basic.status, `${ep.restBase}/`);
+    const admin = await httpCall(
+      ep,
+      ADMIN_PROBE.method,
+      `${ep.restBase}${ADMIN_PROBE.path}`,
+      ADMIN_PROBE.body,
+      timeoutMs
+    );
+    if (admin.status === 200) return "admin";
+    if (admin.status === 401 || admin.status === 403) return "user";
+    throw new HttpStatusError(admin.status, `${ep.restBase}${ADMIN_PROBE.path}`);
+  } catch (err) {
+    log2?.(`core: access probe failed (${describe(err)}); access unknown`);
+    return "unknown";
+  }
+}
+var Inbox = class {
+  constructor(ws, timeoutMs) {
+    this.timeoutMs = timeoutMs;
+    ws.onMessage((text2) => {
+      let m;
+      try {
+        m = JSON.parse(text2);
+      } catch {
+        return;
+      }
+      if (!m || typeof m !== "object") return;
+      if (this.route) this.route(m);
+      else if (this.waiters.length) this.waiters.shift().resolve(m);
+      else this.queue.push(m);
+    });
+    ws.on("close", () => {
+      this.ended = true;
+      for (const w of this.waiters.splice(0)) w.reject(new CoreUnavailableError("socket closed"));
+    });
+  }
+  timeoutMs;
+  queue = [];
+  waiters = [];
+  ended = false;
+  route;
+  next() {
+    const queued = this.queue.shift();
+    if (queued) return Promise.resolve(queued);
+    if (this.ended) return Promise.reject(new CoreUnavailableError("socket closed"));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new CoreUnavailableError("handshake timed out")),
+        this.timeoutMs
+      );
+      this.waiters.push({
+        resolve: (m) => (clearTimeout(timer), resolve(m)),
+        reject: (e) => (clearTimeout(timer), reject(e))
+      });
+    });
+  }
+};
+var isObject = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
+var isStateOrNull = (x) => x === null || isObject(x) && typeof x.entity_id === "string" && typeof x.state === "string" && (x.attributes === void 0 || isObject(x.attributes));
+function isStateChangedEvent(x) {
+  if (!isObject(x) || x.event_type !== "state_changed" || typeof x.time_fired !== "string")
+    return false;
+  const d = x.data;
+  return isObject(d) && typeof d.entity_id === "string" && "old_state" in d && "new_state" in d && isStateOrNull(d.old_state) && isStateOrNull(d.new_state);
+}
+var WsSession = class {
+  constructor(ws, inbox, transport, coreVersion, access, opts) {
+    this.ws = ws;
+    this.transport = transport;
+    this.coreVersion = coreVersion;
+    this.access = access;
+    this.opts = opts;
+    inbox.route = (m) => this.onMessage(m);
+    ws.onError = (err) => this.opts.log(`core: message handling failed (${describeBug(err)})`);
+    this.closed = new Promise((resolve) => {
+      if (!ws.isOpen) return resolve();
+      ws.on("close", () => {
+        this.stopPing();
+        for (const p of this.pending.values()) p.reject(new CoreUnavailableError("socket closed"));
+        this.pending.clear();
+        resolve();
+      });
+    });
+    if (ws.isOpen) this.startPing();
+  }
+  ws;
+  transport;
+  coreVersion;
+  access;
+  opts;
+  nextId = 1;
+  pending = /* @__PURE__ */ new Map();
+  subscriptions = /* @__PURE__ */ new Map();
+  pingTimer;
+  pongTimer;
+  pingId;
+  closed;
+  /**
+   * Liveness (#64): Core's websocket `ping` on a timer. No `pong` in time means Core is
+   * hung, and the socket is dropped so the agent reports it and reconnects.
+   */
+  startPing() {
+    this.pingTimer = setInterval(() => {
+      if (this.pingId !== void 0) return;
+      const id = this.nextId++;
+      this.pingId = id;
+      try {
+        this.ws.send(JSON.stringify({ id, type: "ping" }));
+      } catch {
+        this.ws.destroy();
+        return;
+      }
+      this.pongTimer = setTimeout(() => {
+        this.opts.log(`core: no pong in ${this.opts.pingTimeoutMs} ms; dropping the session`);
+        this.ws.destroy();
+      }, this.opts.pingTimeoutMs);
+      this.pongTimer.unref();
+    }, this.opts.pingEveryMs);
+    this.pingTimer.unref();
+  }
+  stopPing() {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.pongTimer) clearTimeout(this.pongTimer);
+    this.pingTimer = this.pongTimer = void 0;
+  }
+  onMessage(m) {
+    if (typeof m.id !== "number") return;
+    if (m.type === "pong") {
+      if (m.id === this.pingId) {
+        if (this.pongTimer) clearTimeout(this.pongTimer);
+        this.pongTimer = this.pingId = void 0;
+      }
+      return;
+    }
+    if (m.type === "event") {
+      const handler = this.subscriptions.get(m.id);
+      if (!handler) return;
+      if (!isStateChangedEvent(m.event)) {
+        this.opts.log("core: malformed event dropped");
+        return;
+      }
+      const failed = (err) => this.opts.log(`core: event handler failed (${describeBug(err)})`);
+      try {
+        const r = handler(m.event);
+        if (r instanceof Promise) r.catch(failed);
+      } catch (err) {
+        failed(err);
+      }
+      return;
+    }
+    if (m.type !== "result") return;
+    const p = this.pending.get(m.id);
+    if (!p) return;
+    this.pending.delete(m.id);
+    if (m.success) p.resolve(m.result);
+    else {
+      const e = m.error ?? {};
+      p.reject(new CoreCallError(`core: ${e.code ?? "error"}: ${e.message ?? ""}`));
+    }
+  }
+  command(type, extra = {}, timeoutMs = this.opts.timeoutMs) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`core: ${type} timed out`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => (clearTimeout(timer), resolve(v)),
+        reject: (e) => (clearTimeout(timer), reject(e))
+      });
+      try {
+        this.ws.send(JSON.stringify({ id, type, ...extra }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new CoreUnavailableError(String(err)));
+      }
+    });
+  }
+  getStates() {
+    return this.command("get_states");
+  }
+  listEntities() {
+    return this.command("config/entity_registry/list");
+  }
+  async onStateChanged(handler) {
+    const id = this.nextId;
+    this.subscriptions.set(id, handler);
+    try {
+      await this.command("subscribe_events", { event_type: "state_changed" });
+    } catch (err) {
+      this.subscriptions.delete(id);
+      throw err;
+    }
+  }
+  /**
+   * The one write, fixed in code: domain, service and the three data keys are literals here,
+   * and the values come only from `notificationFor`'s table (record 0096). No target, no
+   * entity. What Core answers is not read.
+   */
+  async createNotification(n) {
+    await this.command("call_service", {
+      domain: "persistent_notification",
+      service: "create",
+      service_data: { notification_id: n.notificationId, title: n.title, message: n.message }
+    });
+  }
+  /**
+   * Core answers `{ exposed_entities: { <entity id>: { <assistant>: true | false } } }` [read:
+   * `homeassistant/components/homeassistant/exposed_entities.py`, branch `dev`, 16 Dec 2026;
+   * belief until seen on B00]. Anything else reads as an empty list: nothing exposed.
+   */
+  async listExposed() {
+    const r = await this.command("homeassistant/expose_entity/list");
+    const list2 = isObject(r) ? r.exposed_entities : void 0;
+    if (!isObject(list2)) return {};
+    const out = {};
+    for (const [id, v] of Object.entries(list2)) if (isObject(v)) out[id] = v;
+    return out;
+  }
+  async listAreas() {
+    const r = await this.command("config/area_registry/list");
+    return Array.isArray(r) ? r.filter(
+      (a) => isObject(a) && typeof a.area_id === "string" && typeof a.name === "string"
+    ) : [];
+  }
+  async listDevices() {
+    const r = await this.command("config/device_registry/list");
+    return Array.isArray(r) ? r.filter((d) => isObject(d) && typeof d.id === "string") : [];
+  }
+  /**
+   * The entity action (record 0110, A2). The domain, the service and the one data key come
+   * only from the frozen table in `act-table.ts`, looked up by the step's key; the target is the
+   * one entity, which must be of the row's domain; the only data value is the step's number.
+   */
+  async actOnEntity(step) {
+    if (!Object.hasOwn(ACT_SERVICES, step.key)) throw new Error("not an action this hub knows");
+    const row = ACT_SERVICES[step.key];
+    const id = ENTITY_ID.exec(step.entityId);
+    if (!id || id[1] !== row.domain) throw new Error("entity of another kind");
+    if (row.slot === null ? step.value !== null : !isActValue(step.value))
+      throw new Error("parameter does not fit");
+    const data = row.slot === null ? {} : { [row.slot]: step.value };
+    await this.command("call_service", {
+      domain: row.domain,
+      service: row.service,
+      service_data: data,
+      target: { entity_id: step.entityId }
+    });
+  }
+  /**
+   * Record 0168, `agent.update` (Security on #849, B2): the domain, the service and the one data
+   * key are literals; the target is one whole update entity id, found by the caller on our own
+   * App's device.
+   */
+  async installAppUpdate(entityId2) {
+    if (!UPDATE_ENTITY.test(entityId2)) throw new Error("not an update entity");
+    await this.command(
+      "call_service",
+      {
+        domain: "update",
+        service: "install",
+        service_data: { backup: true },
+        target: { entity_id: entityId2 }
+      },
+      MAINTENANCE_CALL_MS.install
+    );
+  }
+  /**
+   * Record 0168, `agent.update`, Security's ruling on #849 (refresh before install): asks our
+   * App's own update entity to refresh, which reloads the App store as Core and installs
+   * nothing. Literals only; the target is one whole update entity id found by the caller.
+   * Core answers before the reload runs, so the caller polls the offer afterwards.
+   */
+  async refreshAppUpdate(entityId2) {
+    if (!UPDATE_ENTITY.test(entityId2)) throw new Error("not an update entity");
+    await this.command("call_service", {
+      domain: "homeassistant",
+      service: "update_entity",
+      service_data: {},
+      target: { entity_id: entityId2 }
+    });
+  }
+  /** Record 0168, `core.restart`: literals only, no data, so never safe mode. */
+  async restartCore() {
+    await this.command(
+      "call_service",
+      { domain: "homeassistant", service: "restart", service_data: {} },
+      MAINTENANCE_CALL_MS.restart
+    );
+  }
+  async close() {
+    this.stopPing();
+    this.ws.close();
+    await this.closed;
+  }
+};
+
+// src/commands/maintain.ts
+var NO_UPDATE_ENTITY = "the App's update entity is missing; restart Home Assistant first (#846)";
+var isObject2 = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
+function hasOwnIdentifier(identifiers, slug) {
+  return Array.isArray(identifiers) && identifiers.some(
+    (pair) => Array.isArray(pair) && pair.length === 2 && pair[0] === "hassio" && pair[1] === slug
+  );
+}
+function restartReason(err) {
+  return /config/i.test(err.message) ? "config-invalid" : "platform-refused";
+}
+function installReason(err) {
+  if (/backup/i.test(err.message)) return "backup-failed";
+  if (/space|disk full|no room/i.test(err.message)) return "no-space";
+  return "platform-refused";
+}
+var Maintainer = class {
+  constructor(deps) {
+    this.deps = deps;
+    this.log = deps.log ?? (() => {
+    });
+  }
+  deps;
+  log;
+  /** Nothing updates or restarts: no Supervisor job, no update entity in progress. */
+  async idle() {
+    const s = this.deps.session();
+    const sv = this.deps.supervisor;
+    if (!s || !sv) return false;
+    const [jobs, states] = await Promise.all([sv.jobsRunning(), s.getStates()]);
+    if (jobs) return false;
+    return !states.some(
+      (e) => e.entity_id.startsWith("update.") && isObject2(e.attributes) && (e.attributes.in_progress === true || typeof e.attributes.in_progress === "number")
+    );
+  }
+  /**
+   * Our App's own update entity, or null. Found by device identifier only; an id that is not
+   * one whole `update.*` id is never returned.
+   */
+  async ownUpdateEntity(s, slug) {
+    const devices = (await s.listDevices()).filter((d) => hasOwnIdentifier(d.identifiers, slug));
+    if (devices.length !== 1) return null;
+    const device2 = devices[0].id;
+    const entities = (await s.listEntities()).filter(
+      (e) => e.device_id === device2 && e.platform === "hassio" && UPDATE_ENTITY.test(e.entity_id) && !e.disabled_by
+    );
+    if (entities.length !== 1) return null;
+    const id = entities[0].entity_id;
+    const state = (await s.getStates()).find((e) => e.entity_id === id);
+    if (!state || state.state === "unavailable") return null;
+    return id;
+  }
+  async prepare(name, options = {}) {
+    const sv = this.deps.supervisor;
+    if (!sv) return { ok: false, why: "no Supervisor access" };
+    switch (name) {
+      case "agent.restart":
+        return { ok: true, installed: null, offered: null };
+      case "core.restart":
+        return this.deps.session() ? { ok: true, installed: null, offered: null } : { ok: false, why: "Core is not connected" };
+      case "agent.update": {
+        const s = this.deps.session();
+        if (!s) return { ok: false, why: "Core is not connected" };
+        try {
+          let self = await sv.self();
+          const entity = await this.ownUpdateEntity(s, self.slug);
+          if (!entity) return { ok: false, why: NO_UPDATE_ENTITY };
+          const to = options.to;
+          let refresh = "not-needed";
+          if (to && to !== HUB_MAINTENANCE_LATEST && to !== self.versionLatest) {
+            if (!options.mayRefresh) refresh = "skipped-recent";
+            else if (options.beforeRefresh?.() !== false) {
+              refresh = "asked";
+              await s.refreshAppUpdate(entity).catch(() => {
+              });
+              self = await this.waitOffered(sv, to, self);
+            }
+          }
+          return { ok: true, installed: self.version, offered: self.versionLatest, refresh };
+        } catch (err) {
+          return { ok: false, why: `not read (${describeError(err)})` };
+        }
+      }
+      default:
+        return { ok: false, why: "not built in this version" };
+    }
+  }
+  /** Reads the offer again until it is `to`, for at most the bound; returns the last read. */
+  async waitOffered(sv, to, last) {
+    const every = this.deps.refreshPollMs ?? MAINTENANCE_WAIT.refreshPollMs;
+    const end = Date.now() + (this.deps.refreshWaitMs ?? MAINTENANCE_WAIT.refreshWaitMs);
+    while (last.versionLatest !== to && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, every));
+      last = await sv.self().catch(() => last);
+    }
+    return last;
+  }
+  async start(name, to) {
+    try {
+      switch (name) {
+        case "agent.update": {
+          const s = this.deps.session();
+          const sv = this.deps.supervisor;
+          if (!s || !sv) return { ok: false, reason: "platform-refused" };
+          const self = await sv.self();
+          if (!to || self.versionLatest !== to || self.version === to)
+            return { ok: false, reason: "platform-refused" };
+          const entity = await this.ownUpdateEntity(s, self.slug);
+          if (!entity) return { ok: false, reason: "platform-refused" };
+          try {
+            await s.installAppUpdate(entity);
+            return { ok: true };
+          } catch (err) {
+            if (err instanceof CoreCallError) return { ok: false, reason: installReason(err) };
+            return { ok: "unknown" };
+          }
+        }
+        case "core.restart": {
+          const s = this.deps.session();
+          if (!s) return { ok: false, reason: "platform-refused" };
+          try {
+            await s.restartCore();
+            return { ok: true };
+          } catch (err) {
+            if (err instanceof CoreCallError) return { ok: false, reason: restartReason(err) };
+            return { ok: "unknown" };
+          }
+        }
+        case "agent.restart": {
+          const r = await this.deps.supervisor?.restartSelf();
+          if (r === "refused" || r === void 0) return { ok: false, reason: "platform-refused" };
+          return r === "accepted" ? { ok: true } : { ok: "unknown" };
+        }
+        default:
+          return { ok: false, reason: "platform-refused" };
+      }
+    } catch (err) {
+      this.log(`maintenance: ${name} call not made (${describeError(err)})`);
+      return { ok: false, reason: "platform-refused" };
+    }
+  }
+  async facts() {
+    const sv = this.deps.supervisor;
+    const [agentVersion, supervisorBusy] = await Promise.all([
+      sv ? sv.self().then(
+        (x) => x.version,
+        () => null
+      ) : null,
+      sv ? sv.jobsRunning().catch(() => null) : null
+    ]);
+    return {
+      agentVersion,
+      supervisorBusy,
+      coreConnectedMs: this.deps.session() ? this.deps.sessionSince() ?? null : null,
+      coreDroppedMs: this.deps.coreDroppedAt?.() ?? null
+    };
+  }
+};
 
 // src/outbound.ts
 var EXCLUDED_INTEGRATIONS = /* @__PURE__ */ new Set([
@@ -1410,54 +2592,6 @@ function hasLocationAttributes(attributes, depth = 0) {
   );
 }
 
-// src/commands/act-table.ts
-var ACT_SERVICES = Object.freeze({
-  "light:turn_on": Object.freeze({ domain: "light", service: "turn_on", slot: null }),
-  "light:turn_off": Object.freeze({ domain: "light", service: "turn_off", slot: null }),
-  "light:set_brightness": Object.freeze({
-    domain: "light",
-    service: "turn_on",
-    slot: "brightness_pct"
-  }),
-  "switch:turn_on": Object.freeze({ domain: "switch", service: "turn_on", slot: null }),
-  "switch:turn_off": Object.freeze({ domain: "switch", service: "turn_off", slot: null }),
-  "fan:turn_on": Object.freeze({ domain: "fan", service: "turn_on", slot: null }),
-  "fan:turn_off": Object.freeze({ domain: "fan", service: "turn_off", slot: null }),
-  "fan:set_percentage": Object.freeze({
-    domain: "fan",
-    service: "set_percentage",
-    slot: "percentage"
-  }),
-  "cover:open": Object.freeze({ domain: "cover", service: "open_cover", slot: null }),
-  "cover:close": Object.freeze({ domain: "cover", service: "close_cover", slot: null }),
-  "cover:set_position": Object.freeze({
-    domain: "cover",
-    service: "set_cover_position",
-    slot: "position"
-  }),
-  "cover:stop": Object.freeze({ domain: "cover", service: "stop_cover", slot: null })
-});
-var ENTITY_ID = /^([a-z_]{1,32})\.[a-z0-9_]{1,64}$/;
-function isActValue(v) {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 100;
-}
-function actStep(intent, entityId2, slots) {
-  const m = ENTITY_ID.exec(entityId2);
-  if (!m) return null;
-  const key = `${m[1]}:${intent}`;
-  if (!Object.hasOwn(ACT_SERVICES, key)) return null;
-  const row = ACT_SERVICES[key];
-  const given = Object.keys(slots);
-  if (row.slot === null) {
-    if (given.length) return null;
-    return Object.freeze({ key, entityId: entityId2, value: null });
-  }
-  if (given.length !== 1 || given[0] !== row.slot) return null;
-  const v = slots[row.slot];
-  if (!isActValue(v)) return null;
-  return Object.freeze({ key, entityId: entityId2, value: v });
-}
-
 // src/commands/context.ts
 var ASSIST = "conversation";
 function isExposed(exposed, entityId2) {
@@ -1482,10 +2616,10 @@ function contextState(kind, raw) {
   }
   return STATE_WORD.test(raw) ? raw : null;
 }
-function attrsOf(kind, a, wide2) {
+function attrsOf(kind, a, wide) {
   const allowed = [
     ...WIDE.includes(kind) ? [] : ATTRS,
-    ...wide2 ? HUB_CONTEXT_WIDE_ATTRS_BY_KIND[kind] ?? [] : []
+    ...wide ? HUB_CONTEXT_WIDE_ATTRS_BY_KIND[kind] ?? [] : []
   ];
   const out = {};
   for (const key of allowed) {
@@ -1506,7 +2640,7 @@ function changedAt(s) {
   const t = s.last_changed ? Date.parse(s.last_changed) : NaN;
   return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
-function rowPasses(e, area, wide2) {
+function rowPasses(e, area, wide) {
   try {
     encodeHubMessage("reply", {
       v: HUB_WIRE_VERSION,
@@ -1524,7 +2658,7 @@ function rowPasses(e, area, wide2) {
         areas: area && e.area !== null ? [area] : [],
         next: null,
         total: 1,
-        wide: wide2
+        wide
       }
     });
     return true;
@@ -1532,7 +2666,7 @@ function rowPasses(e, area, wide2) {
     return false;
   }
 }
-async function collectHomeContext(session, wide2) {
+async function collectHomeContext(session, wide) {
   const exposed = await session.listExposed();
   const states = await session.getStates();
   const [registry, devices, areaList] = await Promise.all([
@@ -1551,11 +2685,11 @@ async function collectHomeContext(session, wide2) {
   let refused = 0;
   for (const s of states) {
     const kind = s.entity_id.split(".")[0] ?? "";
-    const listed = ORDINARY.includes(kind) || wide2 && WIDE.includes(kind);
+    const listed = ORDINARY.includes(kind) || wide && WIDE.includes(kind);
     if (!listed || !isExposed(exposed, s.entity_id)) continue;
     const reg = byId.get(s.entity_id);
     const attributes = s.attributes ?? {};
-    if (!wide2 && (isExcludedIntegration(reg?.platform) || hasLocationAttributes(attributes)))
+    if (!wide && (isExcludedIntegration(reg?.platform) || hasLocationAttributes(attributes)))
       continue;
     const areaId = reg?.area_id ?? (reg?.device_id ? deviceArea.get(reg.device_id) : null) ?? null;
     const unit = attributes.unit_of_measurement;
@@ -1566,12 +2700,12 @@ async function collectHomeContext(session, wide2) {
       area: areaId && areaNames.has(areaId) ? areaId : null,
       state: contextState(kind, s.state),
       unit: typeof unit === "string" && UNIT.test(unit) ? unit : null,
-      attrs: attrsOf(kind, attributes, wide2),
+      attrs: attrsOf(kind, attributes, wide),
       available: s.state !== "unavailable",
       changedAt: changedAt(s)
     };
     const area = row.area ? { id: row.area, name: areaNames.get(row.area) } : void 0;
-    if (rowPasses(row, area, wide2)) entities.push(row);
+    if (rowPasses(row, area, wide)) entities.push(row);
     else refused++;
   }
   const used = new Set(entities.map((e) => e.area).filter((a) => a !== null));
@@ -1708,8 +2842,8 @@ var READ_COMMANDS = {
     if (ctx.contextOn !== true) throw new Error("context read is off");
     const s = ctx.session();
     if (!s) throw new Error("not connected to Core");
-    const wide2 = args.wide === true && ctx.wideOn?.() === true;
-    return { ...await collectHomeContext(s, wide2), wide: wide2 };
+    const wide = args.wide === true && ctx.wideOn?.() === true;
+    return { ...await collectHomeContext(s, wide), wide };
   }
   // No `network.search`: the local device search was dropped by the founder (record 0086).
 };
@@ -1737,29 +2871,6 @@ async function runCommand(ctx, cmd) {
   } catch (err) {
     return { id: cmd.id, ok: false, error: err instanceof Error ? err.message : String(err) };
   }
-}
-
-// src/errors.ts
-function className(err) {
-  if (err instanceof Error) return /^[A-Za-z0-9_$]{1,60}$/.test(err.name) ? err.name : "Error";
-  return "error";
-}
-function describeError(err) {
-  const e = err;
-  if (typeof e?.status === "number" && Number.isInteger(e.status)) return `HTTP ${e.status}`;
-  if (typeof e?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(e.code)) return e.code;
-  return className(err);
-}
-function describeBug(err) {
-  const name = className(err);
-  if (!(err instanceof Error) || typeof err.stack !== "string") return name;
-  const head = String(err);
-  const frames = err.stack.startsWith(head) ? err.stack.slice(head.length) : "";
-  const m = /^\s+at (?:([A-Za-z0-9_$.<>[\] ]{1,80}) \()?(?:[^\s()]*[/\\])?([A-Za-z0-9_.-]{1,80}):(\d{1,7}):(\d{1,7})\)?$/m.exec(
-    frames
-  );
-  if (!m) return name;
-  return `${name} at ${m[1] ? `${m[1]} ` : ""}${m[2]}:${m[3]}:${m[4]}`;
 }
 
 // src/events/allowlist.ts
@@ -2012,7 +3123,90 @@ function systemShadow(hubId, facts, session, now = /* @__PURE__ */ new Date()) {
   };
 }
 
+// src/supervisor/client.ts
+var isSupervisorMaintenance = (s) => typeof s === "object" && s !== null && typeof s.self === "function" && typeof s.jobsRunning === "function" && typeof s.restartSelf === "function";
+function supervisorTarget(env) {
+  if (env.SUPERVISOR_SOCKET)
+    return { socketPath: env.SUPERVISOR_SOCKET, host: "localhost", port: 80 };
+  if (env.SUPERVISOR_TOKEN)
+    return {
+      host: env.SUPERVISOR_HOST ?? "supervisor",
+      port: Number(env.SUPERVISOR_PORT ?? 80),
+      token: env.SUPERVISOR_TOKEN
+    };
+  throw new Error("no way to reach the Supervisor: neither SUPERVISOR_SOCKET nor SUPERVISOR_TOKEN");
+}
+var SupervisorClient = class {
+  constructor(env) {
+    this.env = env;
+  }
+  env;
+  async get(path) {
+    const res = await getJson(supervisorTarget(this.env), path);
+    if (res.result !== "ok") throw new Error(`supervisor: ${path} returned ${res.result}`);
+    return res.data;
+  }
+  async facts() {
+    const [info, host, self] = await Promise.all([
+      this.get("/info"),
+      this.get("/host/info"),
+      this.get("/addons/self/info")
+    ]);
+    return {
+      supervisorVersion: info.supervisor,
+      coreVersion: info.homeassistant,
+      osVersion: info.hassos ?? null,
+      agentVersion: self.version,
+      machine: info.machine ?? null,
+      arch: info.arch ?? null,
+      diskFreeGb: host.disk_free ?? null,
+      diskTotalGb: host.disk_total ?? null,
+      lastBackupAt: null
+    };
+  }
+  async self() {
+    const d = await this.get(
+      "/addons/self/info"
+    );
+    if (typeof d.slug !== "string" || typeof d.version !== "string")
+      throw new Error("supervisor: /addons/self/info has no slug or version");
+    return {
+      slug: d.slug,
+      version: d.version,
+      versionLatest: typeof d.version_latest === "string" ? d.version_latest : null
+    };
+  }
+  async jobsRunning() {
+    const d = await this.get("/jobs/info");
+    if (!Array.isArray(d.jobs)) throw new Error("supervisor: /jobs/info has no job list");
+    return d.jobs.some(
+      (j) => typeof j !== "object" || j === null || j.done !== true
+    );
+  }
+  async restartSelf() {
+    let res;
+    try {
+      res = await httpCall(
+        supervisorTarget(this.env),
+        "POST",
+        "/addons/self/restart",
+        void 0,
+        6e4
+      );
+    } catch {
+      return "unknown";
+    }
+    if (res.status !== 200) return "refused";
+    try {
+      return JSON.parse(res.body).result === "ok" ? "accepted" : "refused";
+    } catch {
+      return "refused";
+    }
+  }
+};
+
 // src/agent.ts
+var coreDroppedAt;
 function within2(p, ms) {
   return new Promise((resolve) => {
     const t = setTimeout(() => resolve(false), ms);
@@ -2051,6 +3245,8 @@ var Agent = class {
   }
   opts;
   session;
+  /** When the current Core session connected (ms): record 0168 tells a restarted Core by it. */
+  sessionSince;
   stopped = false;
   loopDone;
   wake;
@@ -2068,20 +3264,42 @@ var Agent = class {
    * on it.
    */
   async start() {
-    this.opts.cloud.onCommand(
-      (cmd) => runCommand(
-        {
+    try {
+      this.opts.cloud.onCommand(
+        (cmd) => runCommand(
+          {
+            session: () => this.session,
+            unlistedPath: this.opts.unlistedPath ?? this.opts.events?.unlistedPath ?? true,
+            actionsOn: this.opts.actionsOn === true,
+            contextOn: this.opts.contextOn === true,
+            wideOn: () => this.opts.wideOn?.() === true,
+            entityActOn: this.opts.entityActOn === true
+          },
+          cmd
+        )
+      );
+    } catch (err) {
+      this.log(`commands: not registered (${describeBug(err)}); none will run`);
+    }
+    try {
+      this.opts.cloud.onMaintenance?.(
+        new Maintainer({
           session: () => this.session,
-          unlistedPath: this.opts.unlistedPath ?? this.opts.events?.unlistedPath ?? true,
-          actionsOn: this.opts.actionsOn === true,
-          contextOn: this.opts.contextOn === true,
-          wideOn: () => this.opts.wideOn?.() === true,
-          entityActOn: this.opts.entityActOn === true
-        },
-        cmd
-      )
-    );
-    this.opts.cloud.connect().catch((err) => this.log(`cloud: not connected (${describeError(err)})`));
+          sessionSince: () => this.session ? this.sessionSince : void 0,
+          coreDroppedAt: () => coreDroppedAt,
+          supervisor: isSupervisorMaintenance(this.opts.supervisor) ? this.opts.supervisor : void 0,
+          log: this.log
+        })
+      );
+    } catch (err) {
+      this.log(`maintenance: not registered (${describeBug(err)}); none will run`);
+    }
+    const notConnected = (err) => this.log(`cloud: not connected (${describeError(err)})`);
+    try {
+      this.opts.cloud.connect().catch(notConnected);
+    } catch (err) {
+      notConnected(err);
+    }
     this.loopDone = this.loop();
   }
   async loop() {
@@ -2097,6 +3315,7 @@ var Agent = class {
         }
         this.connects++;
         this.session = s;
+        this.sessionSince = Date.now();
         wait = min;
         this.log(`core: connected over ${s.transport}, access ${s.access}, Core ${s.coreVersion}`);
         await this.refreshRegistry(s);
@@ -2117,6 +3336,7 @@ var Agent = class {
         this.forwarder.setRegistry(void 0);
         this.forwarder.reportKept();
         if (this.stopped) break;
+        coreDroppedAt = Date.now();
         this.log("core: connection closed, reconnecting");
         void this.reportDisconnected();
       } catch (err) {
@@ -2243,17 +3463,20 @@ var Agent = class {
    * on its own (#64, item 10).
    */
   async stop() {
-    this.stopped = true;
-    this.wake?.();
-    await this.session?.close().catch(() => {
-    });
-    await this.loopDone;
     const ms = this.opts.stopTimeoutMs ?? 5e3;
-    if (!await within2(this.forwarder.flush(), ms))
-      this.log(`events: not sent within ${ms} ms of stop, ${this.forwarder.pending} dropped`);
-    this.forwarder.stop();
-    if (!await within2(this.opts.cloud.close(), ms))
-      this.log(`cloud: link did not close within ${ms} ms of stop`);
+    try {
+      this.stopped = true;
+      this.wake?.();
+      await this.session?.close().catch(() => {
+      });
+      await this.loopDone;
+      if (!await within2(this.forwarder.flush(), ms))
+        this.log(`events: not sent within ${ms} ms of stop, ${this.forwarder.pending} dropped`);
+      this.forwarder.stop();
+    } finally {
+      if (!await within2(this.opts.cloud.close(), ms))
+        this.log(`cloud: link did not close within ${ms} ms of stop`);
+    }
   }
 };
 
@@ -2281,7 +3504,9 @@ var FRESH = {
   nextEvent: 1,
   approvals: [],
   actionTimes: [],
-  actionsLost: false
+  actionsLost: false,
+  maintenance: null,
+  lastRefreshMs: null
 };
 var LOST = () => ({
   ...structuredClone(FRESH),
@@ -2331,6 +3556,16 @@ var LinkStateStore = class {
       st.actionTimes = [...st.actionTimes.filter((t) => inWindow(t, now)), now];
     });
   }
+  /**
+   * Record 0168: the approval id and the maintenance record in one write, before the call.
+   * Not counted toward the action cap: maintenance does not act in the home.
+   */
+  startMaintenance(approvalId, record) {
+    this.update((st) => {
+      st.approvals.push(approvalId);
+      st.maintenance = structuredClone(record);
+    });
+  }
   update(change) {
     const next = structuredClone(this.state);
     change(next);
@@ -2375,7 +3610,11 @@ var LinkStateStore = class {
       const approvalsOk = pre || Array.isArray(s.approvals) && s.approvals.every((x) => typeof x === "string");
       const timesOk = pre || Array.isArray(s.actionTimes) && s.actionTimes.every((x) => Number.isFinite(x));
       const lostOk = pre || typeof s.actionsLost === "boolean";
-      if (!assignmentOk || typeof s.cleanToAssign !== "boolean" || !ranOk || !nextOk || !approvalsOk || !timesOk || !lostOk)
+      const m = s.maintenance;
+      const maintenanceOk = m === void 0 || m === null || isMaintenanceRecord(m);
+      const lr = s.lastRefreshMs;
+      const refreshOk = lr === void 0 || lr === null || Number.isFinite(lr);
+      if (!assignmentOk || typeof s.cleanToAssign !== "boolean" || !ranOk || !nextOk || !approvalsOk || !timesOk || !lostOk || !maintenanceOk || !refreshOk)
         throw new Error("bad state");
       return {
         assignment: { n, assigned: s.assignment.assigned },
@@ -2384,7 +3623,9 @@ var LinkStateStore = class {
         nextEvent: s.nextEvent,
         approvals: pre ? [] : s.approvals,
         actionTimes: pre ? [] : s.actionTimes,
-        actionsLost: pre ? false : s.actionsLost
+        actionsLost: pre ? false : s.actionsLost,
+        maintenance: isMaintenanceRecord(m) ? m : null,
+        lastRefreshMs: typeof lr === "number" ? lr : null
       };
     } catch {
       return LOST();
@@ -2883,9 +4124,9 @@ var Outbox = class {
 };
 
 // src/cloud/wire.ts
-function passes(channel, message) {
+function passes(channel, message2) {
   try {
-    encodeHubMessage(channel, message);
+    encodeHubMessage(channel, message2);
     return true;
   } catch {
     return false;
@@ -2927,7 +4168,9 @@ function toReported(shadow, ctx) {
     update: { id: null, part: null, state: "idle", from: null, to: null, reason: null, at: null },
     reset: null,
     ...ctx.features ? { features: [...ctx.features] } : {},
-    ...ctx.reportEveryS !== void 0 ? { reportEveryS: ctx.reportEveryS } : {}
+    ...ctx.reportEveryS !== void 0 ? { reportEveryS: ctx.reportEveryS } : {},
+    ...ctx.maintenance !== void 0 ? { maintenance: ctx.maintenance } : {},
+    ...ctx.maintenanceKinds ? { maintenanceKinds: [...ctx.maintenanceKinds] } : {}
   };
   const blank = {
     ...base,
@@ -3031,18 +4274,19 @@ function pingReply(head) {
     result: {}
   };
 }
-function notificationReply(head, approvalId, message) {
+function notificationReply(head, approvalId, message2) {
   return {
     v: HUB_WIRE_VERSION,
     kind: "hub.reply",
     ...head,
     name: "notification.create",
     ok: true,
-    result: { created: true, approvalId, message }
+    result: { created: true, approvalId, message: message2 }
   };
 }
 
 // src/cloud/device-broker-link.ts
+var PROCESS_BOOT_ID = randomUUID();
 var BROKER_PORT = 8883;
 function stateTopics(hubId) {
   const base = `$aws/things/${hubId}/shadow/name/${HUB_STATE_DOCUMENT}/update`;
@@ -3089,6 +4333,7 @@ var DeviceBrokerLink = class {
   constructor(opts) {
     this.opts = opts;
     this.hubId = opts.hubId;
+    this.bootId = opts.bootId ?? PROCESS_BOOT_ID;
     this.topics = linkTopics(opts.hubId);
     this.log = opts.log ?? (() => {
     });
@@ -3106,7 +4351,7 @@ var DeviceBrokerLink = class {
   random;
   outbox;
   state;
-  bootId = randomUUID();
+  bootId;
   upSince;
   handler;
   conn;
@@ -3131,6 +4376,15 @@ var DeviceBrokerLink = class {
   contextReads = [];
   /** Whether the link has connected since this start; tests and the bench read it. */
   connectedOnce = false;
+  /** Record 0168: the agent's way to maintain the hub; none means no maintenance runs. */
+  maintainer;
+  /** The cloud's `hold` from the last `HubDesired` of this run; unknown reads as held. */
+  hold;
+  /** True while a maintenance command is between its gate and its record on disk. */
+  maintaining = false;
+  maintenanceTimer;
+  checking;
+  closed = false;
   /**
    * The one place the wide read's switch is worked out: the bench-only option on AND before the
    * contract's end date. The gate, the runner, the pager and `features` all use this.
@@ -3190,8 +4444,19 @@ var DeviceBrokerLink = class {
   onCommand(handler) {
     this.handler = handler;
   }
+  onMaintenance(host) {
+    this.maintainer = host;
+    if (isOpen(this.state.get().maintenance)) this.scheduleCheck(0);
+  }
+  /** The last maintenance command as the report carries it. */
+  get maintenance() {
+    return this.state.get().maintenance;
+  }
   async close() {
     this.running = false;
+    this.closed = true;
+    clearTimeout(this.maintenanceTimer);
+    this.maintenanceTimer = void 0;
     clearTimeout(this.drainTimer);
     this.wakeLoop?.();
     this.opening?.close();
@@ -3302,7 +4567,9 @@ var DeviceBrokerLink = class {
       upSince: this.upSince,
       assignment: this.state.get().assignment,
       features: this.features(),
-      ...this.opts.reportEveryS !== void 0 ? { reportEveryS: this.opts.reportEveryS } : {}
+      ...this.opts.reportEveryS !== void 0 ? { reportEveryS: this.opts.reportEveryS } : {},
+      maintenance: this.maintenance ? toWire(this.maintenance) : null,
+      maintenanceKinds: this.maintainer ? maintenanceKindsOn() : []
     });
     const body = JSON.stringify({ ...reported, reportedAt: null });
     const nowMs = this.now().getTime();
@@ -3460,6 +4727,7 @@ var DeviceBrokerLink = class {
       this.log("cloud: desired refused (another hub's)");
       return;
     }
+    this.hold = desired.hold;
     const s = this.state.get();
     const change = assignmentChange(s.assignment, desired.assignment, s.cleanToAssign);
     if (desired.update)
@@ -3490,6 +4758,7 @@ var DeviceBrokerLink = class {
       this.log(`cloud: command refused (${wireReason(err)})`);
       return;
     }
+    if (isHubMaintenanceCommand(request)) return this.onMaintenanceCommand(request);
     const s = this.state.get();
     const now = this.now();
     const head = {
@@ -3547,6 +4816,13 @@ var DeviceBrokerLink = class {
         return this.runNotification(request, head);
       case "entity.act":
         return this.runEntityAct(request, head);
+      // Record 0168: maintenance never comes here (`onMaintenanceCommand`); a slip is refused.
+      case "agent.update":
+      case "agent.restart":
+      case "core.restart":
+      case "core.update":
+      case "supervisor.update":
+        return failedReply(head, request.name, "not-ready");
       default: {
         const unhandled = request;
         void unhandled;
@@ -3716,6 +4992,202 @@ var DeviceBrokerLink = class {
     this.logAction(request, `done ${okCount} of ${reply.result.results.length} ok`);
     return reply;
   }
+  // ---- maintenance (record 0168) ---------------------------------------------------------
+  /**
+   * One maintenance command, in this order:
+   * 1. the gate (`commandRefusal`) with the hub's own view: idle only when nothing of its own is
+   *    open, nothing else is between gate and disk, and the agent finds no Supervisor job and no
+   *    update in progress;
+   * 2. the command id kept as run;
+   * 3. the kind checked (`prepare`) and, for an update, the target (`hubMaintenanceTarget`):
+   *    refusals here leave the approval unused;
+   * 4. the approval id and the record (`started`) in one write;
+   * 5. the accepted reply and a report, and a wait for them to leave;
+   * 6. the call; its outcome comes from the record (`checkMaintenance`).
+   */
+  async onMaintenanceCommand(request) {
+    const host = this.maintainer;
+    const now = this.now();
+    const head = () => ({
+      hubId: this.hubId,
+      bootId: this.bootId,
+      commandId: request.commandId,
+      assignment: this.state.get().assignment.n,
+      at: this.now().toISOString()
+    });
+    const refuse = (error, why) => {
+      this.logMaintenance(request, `refused ${error}${why ? ` (${why})` : ""}`);
+      if (error !== "wrong-hub") this.queueReply(failedReply(head(), request.name, error));
+    };
+    const mine = !this.maintaining;
+    if (mine) this.maintaining = true;
+    try {
+      let idle = false;
+      if (mine && host && !isOpen(this.state.get().maintenance)) {
+        try {
+          idle = await host.idle();
+        } catch {
+          idle = false;
+        }
+      }
+      if (this.closed) return;
+      const s = this.state.get();
+      const last = s.maintenance;
+      const refusal = commandRefusal(request, {
+        hubId: this.hubId,
+        held: s.assignment,
+        now,
+        clockSet: this.clockSet,
+        alreadyRan: (id) => this.state.hasRun(id),
+        ...this.state.actionGate(now.getTime()),
+        maintenanceOn: host ? maintenanceKindsOn() : [],
+        maintenanceIdle: idle,
+        ...last ? { lastMaintenanceAt: new Date(last.startedMs) } : {},
+        updatesHeld: this.hold ?? true
+      });
+      if (refusal) return refuse(refusal);
+      this.state.update((st) => void st.ran.push(request.commandId));
+      const isUpdate = HUB_MAINTENANCE_UPDATES.includes(request.name);
+      const asked = "to" in request.args ? request.args.to : void 0;
+      if (isUpdate && typeof asked !== "string") return refuse("not-ready", "no target");
+      const lastRefresh = this.state.get().lastRefreshMs;
+      const prepared = await host.prepare(request.name, {
+        ...asked !== void 0 ? { to: asked } : {},
+        mayRefresh: lastRefresh === null || !(this.now().getTime() - lastRefresh < MAINTENANCE_WAIT.refreshGapMs),
+        beforeRefresh: () => {
+          if (this.closed) return false;
+          this.state.update((st) => void (st.lastRefreshMs = this.now().getTime()));
+          return true;
+        }
+      });
+      if (this.closed) return;
+      if (prepared.ok && prepared.refresh && prepared.refresh !== "not-needed")
+        this.log(
+          `maintenance: command ${request.commandId} refresh ${prepared.refresh === "asked" ? "asked" : "skipped (recent)"}`
+        );
+      if (!prepared.ok) return refuse("not-ready", prepared.why);
+      let to2 = null;
+      if (isUpdate && asked !== void 0) {
+        const target = hubMaintenanceTarget(asked, prepared);
+        if (!target.ok) return refuse(target.error);
+        to2 = target.to;
+      }
+      const startedMs = this.now().getTime();
+      if (!(startedMs < Date.parse(request.expiresAt))) return refuse("expired", "after prepare");
+      const record = {
+        commandId: request.commandId,
+        name: request.name,
+        state: "started",
+        from: isUpdate ? prepared.installed : null,
+        to: to2,
+        reason: null,
+        at: new Date(startedMs).toISOString(),
+        boot: this.bootId,
+        startedMs
+      };
+      this.state.startMaintenance(request.approvalId, record);
+      this.logMaintenance(request, `started${to2 ? ` to ${to2}` : ""}`);
+      this.queueReply({
+        v: HUB_WIRE_VERSION,
+        kind: "hub.reply",
+        ...head(),
+        name: request.name,
+        ok: true,
+        result: { accepted: true, approvalId: request.approvalId, to: to2 }
+      });
+      this.queueReport(true);
+    } finally {
+      if (mine) this.maintaining = false;
+    }
+    await this.waitSent(MAINTENANCE_WAIT.replySentMs);
+    if (this.closed) return;
+    const to = this.state.get().maintenance?.to ?? null;
+    const result = await host.start(request.name, to).catch(() => ({ ok: "unknown" }));
+    if (this.closed) return;
+    if (result.ok === false) return this.finishMaintenance("failed", result.reason);
+    this.setMaintenanceState("waiting-health");
+    this.scheduleCheck(0);
+  }
+  /** Waits until no reply or report waits in the outbox, at most `ms`. */
+  async waitSent(ms) {
+    const end = Date.now() + ms;
+    while (Date.now() < end && this.outbox.list().some((i) => i.channel !== "events")) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  setMaintenanceState(state) {
+    if (this.closed) return;
+    const r = this.state.get().maintenance;
+    if (!r || !isOpen(r) || r.state === state) return;
+    this.state.update((st) => {
+      st.maintenance = { ...r, state, at: this.now().toISOString() };
+    });
+    this.queueReport(true);
+  }
+  /** Closes the open record once: a closed record is never decided again. */
+  finishMaintenance(state, reason) {
+    if (this.closed) return;
+    const r = this.state.get().maintenance;
+    if (!r || !isOpen(r)) return;
+    this.state.update((st) => {
+      st.maintenance = { ...r, state, reason, at: this.now().toISOString() };
+    });
+    clearTimeout(this.maintenanceTimer);
+    this.maintenanceTimer = void 0;
+    this.log(
+      `maintenance: command ${r.commandId} name ${r.name} result ${state}${reason ? ` ${reason}` : ""}`
+    );
+    this.queueReport(true);
+  }
+  scheduleCheck(ms = this.opts.maintenanceCheckMs ?? MAINTENANCE_WAIT.checkEveryMs) {
+    if (!this.maintainer || this.closed) return;
+    clearTimeout(this.maintenanceTimer);
+    this.maintenanceTimer = setTimeout(() => {
+      this.maintenanceTimer = void 0;
+      void this.checkMaintenance();
+    }, ms);
+    this.maintenanceTimer.unref?.();
+  }
+  /** Decides an open record from what the hub reads now; checks again later while open. */
+  checkMaintenance() {
+    if (this.checking) return this.checking;
+    this.checking = (async () => {
+      const host = this.maintainer;
+      const r = this.state.get().maintenance;
+      if (!host || !r || !isOpen(r)) return;
+      let facts;
+      try {
+        facts = { ...await host.facts(), boot: this.bootId };
+      } catch {
+        facts = {
+          boot: this.bootId,
+          agentVersion: null,
+          supervisorBusy: null,
+          coreConnectedMs: null,
+          coreDroppedMs: null
+        };
+      }
+      if (this.closed) return;
+      const v = verdict(r, facts, this.now().getTime());
+      if (v) this.finishMaintenance(v.state, v.state === "failed" ? v.reason : null);
+      else {
+        if (r.boot !== this.bootId && r.name !== "core.restart")
+          this.setMaintenanceState("waiting-health");
+        if (!this.closed) this.scheduleCheck();
+      }
+    })().finally(() => this.checking = void 0);
+    return this.checking;
+  }
+  /**
+   * One line per maintenance command (as for actions, Security on #603): command id, approval
+   * id, name, what came of it. Every value was checked by the contract's parser or is a word
+   * from a closed list.
+   */
+  logMaintenance(request, result) {
+    this.log(
+      `maintenance: command ${request.commandId} approval ${request.approvalId} name ${request.name} result ${result}`
+    );
+  }
   /**
    * The broker's answer to this hub's own report carries the broker's time. When it agrees
    * with the hub's clock within two minutes, the clock counts as set for this start, and
@@ -3788,659 +5260,69 @@ var LogCloudLink = class {
   }
 };
 
-// src/core/http.ts
-import { request as httpRequest } from "http";
-import { EventEmitter } from "events";
+// src/identity/store.ts
+import {
+  existsSync as existsSync2,
+  mkdirSync as mkdirSync3,
+  readdirSync as readdirSync2,
+  readFileSync as readFileSync5,
+  renameSync as renameSync3,
+  rmSync as rmSync2,
+  writeFileSync as writeFileSync2
+} from "fs";
+import { dirname, join as join5 } from "path";
 
-// src/core/ws-codec.ts
-import { createHash, randomBytes } from "crypto";
-var OP = { cont: 0, text: 1, binary: 2, close: 8, ping: 9, pong: 10 };
-var GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-function acceptKey(key) {
-  return createHash("sha1").update(key + GUID).digest("base64");
+// src/options.ts
+import { readFileSync as readFileSync4 } from "fs";
+var REPORT_EVERY_MINUTES = Object.freeze({ min: 5, max: 15, default: 15 });
+var UNPROVISIONED = "unprovisioned";
+var OPTIONS_PATH = "/data/options.json";
+var HUB_ID_PATTERN = /^hub-[0-9a-hjkmnp-tv-z]{8}$/;
+function isHubId(value) {
+  return HUB_ID_PATTERN.test(value);
 }
-function newKey() {
-  return randomBytes(16).toString("base64");
-}
-function encodeFrame(opcode, payload, mask) {
-  const len = payload.length;
-  const lenBytes = len < 126 ? 0 : len < 65536 ? 2 : 8;
-  const head = Buffer.alloc(2 + lenBytes + (mask ? 4 : 0));
-  head[0] = 128 | opcode;
-  head[1] = (mask ? 128 : 0) | (lenBytes === 0 ? len : lenBytes === 2 ? 126 : 127);
-  if (lenBytes === 2) head.writeUInt16BE(len, 2);
-  if (lenBytes === 8) head.writeBigUInt64BE(BigInt(len), 2);
-  if (!mask) return Buffer.concat([head, payload]);
-  const key = randomBytes(4);
-  key.copy(head, 2 + lenBytes);
-  const body = Buffer.from(payload);
-  for (let i = 0; i < body.length; i++) body[i] = body[i] ^ key[i % 4];
-  return Buffer.concat([head, body]);
-}
-var MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
-var FrameTooLargeError = class extends Error {
-};
-var FrameDecoder = class {
-  constructor(maxBytes = MAX_MESSAGE_BYTES) {
-    this.maxBytes = maxBytes;
-  }
-  maxBytes;
-  buf = Buffer.alloc(0);
-  partial;
-  /** Throws FrameTooLargeError as soon as a header or the fragments so far pass the limit. */
-  push(chunk) {
-    this.buf = Buffer.concat([this.buf, chunk]);
-    const out = [];
-    for (; ; ) {
-      if (this.buf.length < 2) break;
-      const b0 = this.buf[0];
-      const b1 = this.buf[1];
-      let len = b1 & 127;
-      let off = 2;
-      if (len === 126) {
-        if (this.buf.length < 4) break;
-        len = this.buf.readUInt16BE(2);
-        off = 4;
-      } else if (len === 127) {
-        if (this.buf.length < 10) break;
-        const big = this.buf.readBigUInt64BE(2);
-        if (big > BigInt(this.maxBytes)) throw new FrameTooLargeError("websocket: frame too large");
-        len = Number(big);
-        off = 10;
-      }
-      const opcode = b0 & 15;
-      const sofar = opcode === OP.cont ? this.partial?.size ?? 0 : 0;
-      if (sofar + len > this.maxBytes) throw new FrameTooLargeError("websocket: message too large");
-      const masked = (b1 & 128) !== 0;
-      const keyOff = off;
-      if (masked) off += 4;
-      if (this.buf.length < off + len) break;
-      const payload = Buffer.from(this.buf.subarray(off, off + len));
-      if (masked) {
-        for (let i = 0; i < payload.length; i++)
-          payload[i] = payload[i] ^ this.buf[keyOff + i % 4];
-      }
-      this.buf = this.buf.subarray(off + len);
-      const fin = (b0 & 128) !== 0;
-      if (opcode >= 8) {
-        out.push({ opcode, payload });
-      } else if (opcode === OP.cont) {
-        if (!this.partial) throw new Error("websocket: continuation without a start frame");
-        this.partial.parts.push(payload);
-        this.partial.size += payload.length;
-        if (fin) {
-          out.push({ opcode: this.partial.opcode, payload: Buffer.concat(this.partial.parts) });
-          this.partial = void 0;
-        }
-      } else if (fin) {
-        out.push({ opcode, payload });
-      } else {
-        this.partial = { opcode, parts: [payload], size: payload.length };
-      }
-    }
-    return out;
-  }
-};
-
-// src/core/http.ts
-var HttpStatusError = class extends Error {
-  constructor(status, path) {
-    super(`HTTP ${status} on ${path}`);
-    this.status = status;
-    this.path = path;
-  }
-  status;
-  path;
-};
-function httpCall(target, method, path, body, timeoutMs = 1e4) {
-  return new Promise((resolve, reject) => {
-    const payload = body === void 0 ? void 0 : Buffer.from(JSON.stringify(body));
-    const req = httpRequest(
-      {
-        ...target.socketPath ? { socketPath: target.socketPath } : { host: target.host, port: target.port },
-        method,
-        path,
-        headers: {
-          ...target.token ? { authorization: `Bearer ${target.token}` } : {},
-          ...payload ? { "content-type": "application/json", "content-length": payload.length } : {}
-        },
-        timeout: timeoutMs
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on(
-          "end",
-          () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") })
-        );
-        res.on("error", reject);
-      }
+function parseOptions(raw, fallbackHubId) {
+  const o = raw ?? {};
+  const set2 = typeof o.hub_id === "string" ? o.hub_id.trim() : "";
+  if (set2 && !isHubId(set2)) {
+    throw new Error(
+      `hub_id must be "hub-" and 8 characters from hub/bench/new-hub-id.mjs, not ${JSON.stringify(set2)}`
     );
-    req.on(
-      "timeout",
-      () => req.destroy(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }))
-    );
-    req.on("error", reject);
-    if (payload) req.write(payload);
-    req.end();
-  });
-}
-async function getJson(target, path) {
-  const res = await httpCall(target, "GET", path);
-  if (res.status !== 200) throw new HttpStatusError(res.status, path);
-  return JSON.parse(res.body);
-}
-var CLOSE_PROTOCOL_ERROR = 1002;
-var CLOSE_TOO_BIG = 1009;
-var WsConnection = class extends EventEmitter {
-  constructor(socket, opts = {}) {
-    super();
-    this.socket = socket;
-    this.closeTimeoutMs = opts.closeTimeoutMs ?? 2e3;
-    const decoder = new FrameDecoder(opts.maxMessageBytes);
-    socket.on("data", (chunk) => {
-      let messages;
-      try {
-        messages = decoder.push(chunk);
-      } catch (err) {
-        const code = err instanceof FrameTooLargeError ? CLOSE_TOO_BIG : CLOSE_PROTOCOL_ERROR;
-        this.open = false;
-        const body = Buffer.alloc(2);
-        body.writeUInt16BE(code);
-        try {
-          socket.write(encodeFrame(OP.close, body, true));
-        } catch {
-        }
-        socket.destroy();
-        return;
-      }
-      for (const m of messages) {
-        if (m.opcode === OP.text) this.deliver(m.payload.toString("utf8"));
-        else if (m.opcode === OP.ping) socket.write(encodeFrame(OP.pong, m.payload, true));
-        else if (m.opcode === OP.close) this.close();
-      }
-    });
-    socket.on("close", () => {
-      this.open = false;
-      if (this.closeTimer) clearTimeout(this.closeTimer);
-      this.emit("close");
-    });
-    socket.on("error", () => socket.destroy());
   }
-  socket;
-  open = true;
-  handler;
-  held = [];
-  closeTimer;
-  closeTimeoutMs;
-  /** Called with whatever a message handler threw. */
-  onError = () => {
+  const hubId = set2 || fallbackHubId;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(hubId)) throw new Error(`hub_id is not a valid id: ${hubId}`);
+  const level = o.log_level;
+  const endpoint = typeof o.cloud_endpoint === "string" ? o.cloud_endpoint.trim().toLowerCase() : "";
+  if (endpoint && !isBrokerHost(endpoint)) {
+    throw new Error("cloud_endpoint must be a host name only: no scheme, port or path");
+  }
+  return {
+    hubId,
+    cloudLink: endpoint ? "device-broker" : "log",
+    cloudEndpoint: endpoint || null,
+    logLevel: level === "debug" || level === "warning" || level === "error" ? level : "info",
+    deviceCertificate: typeof o.device_certificate === "string" && o.device_certificate.trim() ? o.device_certificate : null,
+    // On when absent or `true`; anything else, a hand-edited "false" included, reads as off,
+    // the safe direction (Security, Low on #173).
+    unlistedSafetySensors: !("unlisted_safety_sensors" in o) || o.unlisted_safety_sensors === true,
+    // Off when absent; on only for `true` itself, so a hand-edited "true" stays off.
+    allowActions: o.allow_actions === true,
+    // Bench-only switches: on only for `true` itself, the same as allow_actions.
+    contextOn: o.home_context === true,
+    wideContextOn: o.bench_wide_context === true,
+    entityActOn: o.home_actions === true,
+    devicesListOn: o.home_devices_list === true,
+    reportEveryMinutes: Number.isInteger(o.report_every_minutes) && o.report_every_minutes >= REPORT_EVERY_MINUTES.min && o.report_every_minutes <= REPORT_EVERY_MINUTES.max ? o.report_every_minutes : REPORT_EVERY_MINUTES.default
   };
-  deliver(text2) {
-    if (!this.handler) {
-      this.held.push(text2);
-      return;
-    }
-    try {
-      this.handler(text2);
-    } catch (err) {
-      this.onError(err);
-    }
-  }
-  onMessage(handler) {
-    this.handler = handler;
-    for (const text2 of this.held.splice(0)) this.deliver(text2);
-  }
-  get isOpen() {
-    return this.open;
-  }
-  send(text2) {
-    if (!this.open) throw new Error("websocket closed");
-    this.socket.write(encodeFrame(OP.text, Buffer.from(text2, "utf8"), true));
-  }
-  /**
-   * Sends the close frame and FIN, then waits for the peer to hang up, but only for
-   * closeTimeoutMs: a peer that never does would otherwise hold close() forever (#64).
-   */
-  close() {
-    if (this.open) {
-      this.open = false;
-      try {
-        this.socket.write(encodeFrame(OP.close, Buffer.alloc(0), true));
-      } catch {
-      }
-      this.socket.end();
-      this.closeTimer = setTimeout(() => this.socket.destroy(), this.closeTimeoutMs);
-      this.closeTimer.unref();
-    }
-  }
-  /** Drops the connection at once, without the closing handshake. */
-  destroy() {
-    this.open = false;
-    this.socket.destroy();
-  }
-  /** Hands over bytes that arrived with the upgrade response. */
-  feed(head) {
-    if (head.length) this.socket.emit("data", head);
-  }
-};
-function openWebSocket(target, path, timeoutMs = 1e4, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const key = newKey();
-    const req = httpRequest({
-      ...target.socketPath ? { socketPath: target.socketPath } : { host: target.host, port: target.port },
-      path,
-      headers: {
-        connection: "Upgrade",
-        upgrade: "websocket",
-        "sec-websocket-version": "13",
-        "sec-websocket-key": key
-      },
-      timeout: timeoutMs
-    });
-    req.on("upgrade", (res, socket, head) => {
-      if (res.headers["sec-websocket-accept"] !== acceptKey(key)) {
-        socket.destroy();
-        reject(new Error("websocket: bad accept key"));
-        return;
-      }
-      socket.setTimeout(0);
-      const ws = new WsConnection(socket, opts);
-      ws.feed(head);
-      resolve(ws);
-    });
-    req.on("response", (res) => {
-      res.resume();
-      reject(new HttpStatusError(res.statusCode ?? 0, path));
-    });
-    req.on(
-      "timeout",
-      () => req.destroy(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }))
-    );
-    req.on("error", reject);
-    req.end();
-  });
 }
-
-// src/core/transport.ts
-import { existsSync } from "fs";
-function candidates(env, exists = existsSync) {
-  const out = [];
-  const direct = env.HOMEASSISTANT_API_SOCKET;
-  if (direct && exists(direct)) {
-    out.push({
-      kind: "direct-socket",
-      socketPath: direct,
-      host: "localhost",
-      port: 80,
-      restBase: "/api",
-      wsPath: "/api/websocket"
-    });
-  }
-  if (env.SUPERVISOR_SOCKET) {
-    out.push({
-      kind: "proxy-socket",
-      socketPath: env.SUPERVISOR_SOCKET,
-      host: "localhost",
-      port: 80,
-      restBase: "/core/api",
-      wsPath: "/core/websocket"
-    });
-  }
-  if (env.SUPERVISOR_TOKEN) {
-    out.push({
-      kind: "proxy-tcp",
-      host: env.SUPERVISOR_HOST ?? "supervisor",
-      port: Number(env.SUPERVISOR_PORT ?? 80),
-      restBase: "/core/api",
-      wsPath: "/core/websocket",
-      token: env.SUPERVISOR_TOKEN
-    });
-  }
-  return out;
-}
-function isUnreachable(err) {
-  const code = err?.code;
-  return code === "ECONNREFUSED" || code === "ENOENT" || code === "ENOTSOCK" || code === "ENOTFOUND";
-}
-
-// src/core/adapter.ts
-var CoreUnavailableError = class extends Error {
-};
-var CoreAuthError = class extends Error {
-};
-var ADMIN_PROBE = { method: "POST", path: "/template", body: { template: "ok" } };
-var describe = describeError;
-var CoreAdapter = class {
-  constructor(opts) {
-    this.opts = opts;
-  }
-  opts;
-  async connect() {
-    const list2 = candidates(this.opts.env, this.opts.exists);
-    if (list2.length === 0) {
-      throw new CoreUnavailableError(
-        "no way to reach Core: none of HOMEASSISTANT_API_SOCKET, SUPERVISOR_SOCKET, SUPERVISOR_TOKEN"
-      );
-    }
-    let last;
-    for (const ep of list2) {
-      try {
-        return await this.open(ep);
-      } catch (err) {
-        if (ep.kind === "direct-socket" && !isUnreachable(err)) {
-          this.opts.log?.(`core: ${ep.kind} failed before auth_ok (${describe(err)}), trying next`);
-        } else if (isUnreachable(err)) {
-          this.opts.log?.(`core: ${ep.kind} unreachable (${describe(err)}), trying next`);
-        } else {
-          throw err;
-        }
-        last = err;
-      }
-    }
-    throw new CoreUnavailableError(`core unreachable on every transport: ${describe(last)}`);
-  }
-  async open(ep) {
-    const timeoutMs = this.opts.timeoutMs ?? 1e4;
-    let ws;
-    try {
-      ws = await openWebSocket(ep, ep.wsPath, timeoutMs, {
-        closeTimeoutMs: this.opts.closeTimeoutMs,
-        maxMessageBytes: this.opts.maxMessageBytes
-      });
-    } catch (err) {
-      if (err instanceof HttpStatusError && err.status === 502)
-        throw new CoreUnavailableError(`${ep.kind}: proxy says Core is unavailable`);
-      throw err;
-    }
-    try {
-      const inbox = new Inbox(ws, timeoutMs);
-      const coreVersion = await handshake(ws, inbox, ep);
-      const access = await probeAccess(ep, timeoutMs, this.opts.log);
-      return new WsSession(ws, inbox, ep.kind, coreVersion, access, {
-        timeoutMs,
-        pingEveryMs: this.opts.pingEveryMs ?? 3e4,
-        pingTimeoutMs: this.opts.pingTimeoutMs ?? 1e4,
-        log: this.opts.log ?? (() => {
-        })
-      });
-    } catch (err) {
-      ws.destroy();
-      throw err;
-    }
-  }
-};
-async function handshake(ws, inbox, ep) {
-  let msg = await inbox.next();
-  if (msg.type === "auth_required") {
-    ws.send(JSON.stringify({ type: "auth", access_token: ep.token ?? "" }));
-    msg = await inbox.next();
-  }
-  if (msg.type === "auth_ok") return String(msg.ha_version ?? "unknown");
-  if (msg.type === "auth_invalid") throw new CoreAuthError(`${ep.kind}: ${String(msg.message)}`);
-  throw new Error(`${ep.kind}: unexpected handshake message ${String(msg.type)}`);
-}
-async function probeAccess(ep, timeoutMs, log2) {
+function readOptions(path = OPTIONS_PATH, fallbackHubId = UNPROVISIONED) {
+  let raw = {};
   try {
-    const basic = await httpCall(ep, "GET", `${ep.restBase}/`, void 0, timeoutMs);
-    if (basic.status === 401 || basic.status === 403) return "none";
-    if (basic.status !== 200) throw new HttpStatusError(basic.status, `${ep.restBase}/`);
-    const admin = await httpCall(
-      ep,
-      ADMIN_PROBE.method,
-      `${ep.restBase}${ADMIN_PROBE.path}`,
-      ADMIN_PROBE.body,
-      timeoutMs
-    );
-    if (admin.status === 200) return "admin";
-    if (admin.status === 401 || admin.status === 403) return "user";
-    throw new HttpStatusError(admin.status, `${ep.restBase}${ADMIN_PROBE.path}`);
-  } catch (err) {
-    log2?.(`core: access probe failed (${describe(err)}); access unknown`);
-    return "unknown";
+    raw = JSON.parse(readFileSync4(path, "utf8"));
+  } catch {
   }
+  return parseOptions(raw, fallbackHubId);
 }
-var Inbox = class {
-  constructor(ws, timeoutMs) {
-    this.timeoutMs = timeoutMs;
-    ws.onMessage((text2) => {
-      let m;
-      try {
-        m = JSON.parse(text2);
-      } catch {
-        return;
-      }
-      if (!m || typeof m !== "object") return;
-      if (this.route) this.route(m);
-      else if (this.waiters.length) this.waiters.shift().resolve(m);
-      else this.queue.push(m);
-    });
-    ws.on("close", () => {
-      this.ended = true;
-      for (const w of this.waiters.splice(0)) w.reject(new CoreUnavailableError("socket closed"));
-    });
-  }
-  timeoutMs;
-  queue = [];
-  waiters = [];
-  ended = false;
-  route;
-  next() {
-    const queued = this.queue.shift();
-    if (queued) return Promise.resolve(queued);
-    if (this.ended) return Promise.reject(new CoreUnavailableError("socket closed"));
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new CoreUnavailableError("handshake timed out")),
-        this.timeoutMs
-      );
-      this.waiters.push({
-        resolve: (m) => (clearTimeout(timer), resolve(m)),
-        reject: (e) => (clearTimeout(timer), reject(e))
-      });
-    });
-  }
-};
-var isObject = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
-var isStateOrNull = (x) => x === null || isObject(x) && typeof x.entity_id === "string" && typeof x.state === "string" && (x.attributes === void 0 || isObject(x.attributes));
-function isStateChangedEvent(x) {
-  if (!isObject(x) || x.event_type !== "state_changed" || typeof x.time_fired !== "string")
-    return false;
-  const d = x.data;
-  return isObject(d) && typeof d.entity_id === "string" && "old_state" in d && "new_state" in d && isStateOrNull(d.old_state) && isStateOrNull(d.new_state);
-}
-var WsSession = class {
-  constructor(ws, inbox, transport, coreVersion, access, opts) {
-    this.ws = ws;
-    this.transport = transport;
-    this.coreVersion = coreVersion;
-    this.access = access;
-    this.opts = opts;
-    inbox.route = (m) => this.onMessage(m);
-    ws.onError = (err) => this.opts.log(`core: message handling failed (${describeBug(err)})`);
-    this.closed = new Promise((resolve) => {
-      if (!ws.isOpen) return resolve();
-      ws.on("close", () => {
-        this.stopPing();
-        for (const p of this.pending.values()) p.reject(new CoreUnavailableError("socket closed"));
-        this.pending.clear();
-        resolve();
-      });
-    });
-    if (ws.isOpen) this.startPing();
-  }
-  ws;
-  transport;
-  coreVersion;
-  access;
-  opts;
-  nextId = 1;
-  pending = /* @__PURE__ */ new Map();
-  subscriptions = /* @__PURE__ */ new Map();
-  pingTimer;
-  pongTimer;
-  pingId;
-  closed;
-  /**
-   * Liveness (#64): Core's websocket `ping` on a timer. No `pong` in time means Core is
-   * hung, and the socket is dropped so the agent reports it and reconnects.
-   */
-  startPing() {
-    this.pingTimer = setInterval(() => {
-      if (this.pingId !== void 0) return;
-      const id = this.nextId++;
-      this.pingId = id;
-      try {
-        this.ws.send(JSON.stringify({ id, type: "ping" }));
-      } catch {
-        this.ws.destroy();
-        return;
-      }
-      this.pongTimer = setTimeout(() => {
-        this.opts.log(`core: no pong in ${this.opts.pingTimeoutMs} ms; dropping the session`);
-        this.ws.destroy();
-      }, this.opts.pingTimeoutMs);
-      this.pongTimer.unref();
-    }, this.opts.pingEveryMs);
-    this.pingTimer.unref();
-  }
-  stopPing() {
-    if (this.pingTimer) clearInterval(this.pingTimer);
-    if (this.pongTimer) clearTimeout(this.pongTimer);
-    this.pingTimer = this.pongTimer = void 0;
-  }
-  onMessage(m) {
-    if (typeof m.id !== "number") return;
-    if (m.type === "pong") {
-      if (m.id === this.pingId) {
-        if (this.pongTimer) clearTimeout(this.pongTimer);
-        this.pongTimer = this.pingId = void 0;
-      }
-      return;
-    }
-    if (m.type === "event") {
-      const handler = this.subscriptions.get(m.id);
-      if (!handler) return;
-      if (!isStateChangedEvent(m.event)) {
-        this.opts.log("core: malformed event dropped");
-        return;
-      }
-      const failed = (err) => this.opts.log(`core: event handler failed (${describeBug(err)})`);
-      try {
-        const r = handler(m.event);
-        if (r instanceof Promise) r.catch(failed);
-      } catch (err) {
-        failed(err);
-      }
-      return;
-    }
-    if (m.type !== "result") return;
-    const p = this.pending.get(m.id);
-    if (!p) return;
-    this.pending.delete(m.id);
-    if (m.success) p.resolve(m.result);
-    else {
-      const e = m.error ?? {};
-      p.reject(new Error(`core: ${e.code ?? "error"}: ${e.message ?? ""}`));
-    }
-  }
-  command(type, extra = {}) {
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`core: ${type} timed out`));
-      }, this.opts.timeoutMs);
-      this.pending.set(id, {
-        resolve: (v) => (clearTimeout(timer), resolve(v)),
-        reject: (e) => (clearTimeout(timer), reject(e))
-      });
-      try {
-        this.ws.send(JSON.stringify({ id, type, ...extra }));
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(new CoreUnavailableError(String(err)));
-      }
-    });
-  }
-  getStates() {
-    return this.command("get_states");
-  }
-  listEntities() {
-    return this.command("config/entity_registry/list");
-  }
-  async onStateChanged(handler) {
-    const id = this.nextId;
-    this.subscriptions.set(id, handler);
-    try {
-      await this.command("subscribe_events", { event_type: "state_changed" });
-    } catch (err) {
-      this.subscriptions.delete(id);
-      throw err;
-    }
-  }
-  /**
-   * The one write, fixed in code: domain, service and the three data keys are literals here,
-   * and the values come only from `notificationFor`'s table (record 0096). No target, no
-   * entity. What Core answers is not read.
-   */
-  async createNotification(n) {
-    await this.command("call_service", {
-      domain: "persistent_notification",
-      service: "create",
-      service_data: { notification_id: n.notificationId, title: n.title, message: n.message }
-    });
-  }
-  /**
-   * Core answers `{ exposed_entities: { <entity id>: { <assistant>: true | false } } }` [read:
-   * `homeassistant/components/homeassistant/exposed_entities.py`, branch `dev`, 16 Dec 2026;
-   * belief until seen on B00]. Anything else reads as an empty list: nothing exposed.
-   */
-  async listExposed() {
-    const r = await this.command("homeassistant/expose_entity/list");
-    const list2 = isObject(r) ? r.exposed_entities : void 0;
-    if (!isObject(list2)) return {};
-    const out = {};
-    for (const [id, v] of Object.entries(list2)) if (isObject(v)) out[id] = v;
-    return out;
-  }
-  async listAreas() {
-    const r = await this.command("config/area_registry/list");
-    return Array.isArray(r) ? r.filter(
-      (a) => isObject(a) && typeof a.area_id === "string" && typeof a.name === "string"
-    ) : [];
-  }
-  async listDevices() {
-    const r = await this.command("config/device_registry/list");
-    return Array.isArray(r) ? r.filter((d) => isObject(d) && typeof d.id === "string") : [];
-  }
-  /**
-   * The entity action (record 0110, A2). The domain, the service and the one data key come
-   * only from the frozen table in `act-table.ts`, looked up by the step's key; the target is the
-   * one entity, which must be of the row's domain; the only data value is the step's number.
-   */
-  async actOnEntity(step) {
-    if (!Object.hasOwn(ACT_SERVICES, step.key)) throw new Error("not an action this hub knows");
-    const row = ACT_SERVICES[step.key];
-    const id = ENTITY_ID.exec(step.entityId);
-    if (!id || id[1] !== row.domain) throw new Error("entity of another kind");
-    if (row.slot === null ? step.value !== null : !isActValue(step.value))
-      throw new Error("parameter does not fit");
-    const data = row.slot === null ? {} : { [row.slot]: step.value };
-    await this.command("call_service", {
-      domain: row.domain,
-      service: row.service,
-      service_data: data,
-      target: { entity_id: step.entityId }
-    });
-  }
-  async close() {
-    this.stopPing();
-    this.ws.close();
-    await this.closed;
-  }
-};
 
 // src/identity/csr.ts
 import {
@@ -4537,70 +5419,6 @@ function certificateMatchesKey(certPem, privateKeyPem) {
 }
 
 // src/identity/store.ts
-import {
-  existsSync as existsSync2,
-  mkdirSync as mkdirSync3,
-  readdirSync as readdirSync2,
-  readFileSync as readFileSync5,
-  renameSync as renameSync3,
-  rmSync as rmSync2,
-  writeFileSync as writeFileSync2
-} from "fs";
-import { dirname, join as join5 } from "path";
-
-// src/options.ts
-import { readFileSync as readFileSync4 } from "fs";
-var REPORT_EVERY_MINUTES = Object.freeze({ min: 5, max: 15, default: 15 });
-var UNPROVISIONED = "unprovisioned";
-var OPTIONS_PATH = "/data/options.json";
-var HUB_ID_PATTERN = /^hub-[0-9a-hjkmnp-tv-z]{8}$/;
-function isHubId(value) {
-  return HUB_ID_PATTERN.test(value);
-}
-function parseOptions(raw, fallbackHubId) {
-  const o = raw ?? {};
-  const set2 = typeof o.hub_id === "string" ? o.hub_id.trim() : "";
-  if (set2 && !isHubId(set2)) {
-    throw new Error(
-      `hub_id must be "hub-" and 8 characters from hub/bench/new-hub-id.mjs, not ${JSON.stringify(set2)}`
-    );
-  }
-  const hubId = set2 || fallbackHubId;
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(hubId)) throw new Error(`hub_id is not a valid id: ${hubId}`);
-  const level = o.log_level;
-  const endpoint = typeof o.cloud_endpoint === "string" ? o.cloud_endpoint.trim().toLowerCase() : "";
-  if (endpoint && !isBrokerHost(endpoint)) {
-    throw new Error("cloud_endpoint must be a host name only: no scheme, port or path");
-  }
-  return {
-    hubId,
-    cloudLink: endpoint ? "device-broker" : "log",
-    cloudEndpoint: endpoint || null,
-    logLevel: level === "debug" || level === "warning" || level === "error" ? level : "info",
-    deviceCertificate: typeof o.device_certificate === "string" && o.device_certificate.trim() ? o.device_certificate : null,
-    // On when absent or `true`; anything else, a hand-edited "false" included, reads as off,
-    // the safe direction (Security, Low on #173).
-    unlistedSafetySensors: !("unlisted_safety_sensors" in o) || o.unlisted_safety_sensors === true,
-    // Off when absent; on only for `true` itself, so a hand-edited "true" stays off.
-    allowActions: o.allow_actions === true,
-    // Bench-only switches: on only for `true` itself, the same as allow_actions.
-    contextOn: o.home_context === true,
-    wideContextOn: o.bench_wide_context === true,
-    entityActOn: o.home_actions === true,
-    devicesListOn: o.home_devices_list === true,
-    reportEveryMinutes: Number.isInteger(o.report_every_minutes) && o.report_every_minutes >= REPORT_EVERY_MINUTES.min && o.report_every_minutes <= REPORT_EVERY_MINUTES.max ? o.report_every_minutes : REPORT_EVERY_MINUTES.default
-  };
-}
-function readOptions(path = OPTIONS_PATH, fallbackHubId = UNPROVISIONED) {
-  let raw = {};
-  try {
-    raw = JSON.parse(readFileSync4(path, "utf8"));
-  } catch {
-  }
-  return parseOptions(raw, fallbackHubId);
-}
-
-// src/identity/store.ts
 var IDENTITY_DIR = "/data/identity";
 var START_AGAIN = 'see "Start again" in hub/bench/README.md';
 function create(dir, hubId, now) {
@@ -4664,100 +5482,243 @@ function readdirNames(path) {
   }
 }
 
-// src/supervisor/client.ts
-function supervisorTarget(env) {
-  if (env.SUPERVISOR_SOCKET)
-    return { socketPath: env.SUPERVISOR_SOCKET, host: "localhost", port: 80 };
-  if (env.SUPERVISOR_TOKEN)
-    return {
-      host: env.SUPERVISOR_HOST ?? "supervisor",
-      port: Number(env.SUPERVISOR_PORT ?? 80),
-      token: env.SUPERVISOR_TOKEN
-    };
-  throw new Error("no way to reach the Supervisor: neither SUPERVISOR_SOCKET nor SUPERVISOR_TOKEN");
-}
-var SupervisorClient = class {
-  constructor(env) {
-    this.env = env;
+// src/start.ts
+var START_RETRY_MS = Object.freeze({ min: 5e3, max: 3e5 });
+var STABLE_MS = 30 * 6e4;
+var message = (err) => err instanceof Error ? err.message : String(err);
+var AppStart = class {
+  constructor(deps) {
+    this.deps = deps;
   }
-  env;
-  async get(path) {
-    const res = await getJson(supervisorTarget(this.env), path);
-    if (res.result !== "ok") throw new Error(`supervisor: ${path} returned ${res.result}`);
-    return res.data;
+  deps;
+  stopped = false;
+  runner;
+  /** What the last read of the options and identity found wrong. */
+  planReasons = [];
+  /** What went wrong building the cloud link or the agent on the last try. */
+  buildReasons = [];
+  wakeSleep;
+  /** Tries so far; tests read it. */
+  tries = 0;
+  /** True once a try found nothing wrong. */
+  up = false;
+  /** Rebuilds after contained errors since the App was last stable; tests read it. */
+  rebuilds = 0;
+  /** The wait before each such rebuild, in ms; tests read it. */
+  rebuildWaits = [];
+  /** An error was contained since the last build: the next try rebuilds whatever it reads. */
+  contained = false;
+  recovering = false;
+  upAt = 0;
+  /** Why the App is degraded now; empty when it is not. */
+  get degraded() {
+    return [...this.planReasons, ...this.buildReasons];
   }
-  async facts() {
-    const [info, host, self] = await Promise.all([
-      this.get("/info"),
-      this.get("/host/info"),
-      this.get("/addons/self/info")
-    ]);
-    return {
-      supervisorVersion: info.supervisor,
-      coreVersion: info.homeassistant,
-      osVersion: info.hassos ?? null,
-      agentVersion: self.version,
-      machine: info.machine ?? null,
-      arch: info.arch ?? null,
-      diskFreeGb: host.disk_free ?? null,
-      diskTotalGb: host.disk_total ?? null,
-      lastBackupAt: null
-    };
+  /**
+   * Starts the App and, while anything failed, tries again with backoff. Never rejects.
+   * Resolves once a try finds nothing wrong, or after `stop()`.
+   */
+  async run() {
+    const { min, max } = this.deps.retryMs ?? START_RETRY_MS;
+    let wait = min;
+    let plan = this.plan();
+    while (!this.stopped) {
+      this.tries++;
+      await this.build(plan);
+      if (this.stopped) break;
+      const reasons = this.degraded.join("; ");
+      if (!reasons) {
+        this.up = true;
+        this.upAt = Date.now();
+        this.deps.log(this.tries > 1 ? `start: up after ${this.tries} tries` : "start: up");
+        return;
+      }
+      const running = this.runner ? "running with what works; " : "";
+      this.deps.log(`start: degraded (${reasons}); ${running}next try in ${seconds(wait)} s`);
+      for (; ; ) {
+        await this.sleep(wait);
+        wait = Math.min(wait * 2, max);
+        if (this.stopped) break;
+        plan = this.plan();
+        if (!this.runner || this.contained || this.buildReasons.length || !same(plan.reasons, this.planReasons))
+          break;
+        this.deps.log(`start: still degraded (${reasons}); next try in ${seconds(wait)} s`);
+      }
+      if (this.stopped) break;
+      await this.stopRunner();
+    }
+  }
+  /**
+   * Called by the safety net after an error nothing caught (Architect on #853). The error may
+   * have left part of the agent dead with the process alive, which the Supervisor's watchdog
+   * never sees, so the agent is torn down and built again through the same contained start.
+   * Before the start is up, the start loop's next try rebuilds. Once up, the rebuild waits
+   * `retryMs.min`, doubling with each rebuild to `retryMs.max`, so a repeating error cannot
+   * spin; `STABLE_MS` up without an error resets the wait. Never rejects, never exits.
+   */
+  async recover() {
+    if (this.stopped) return;
+    this.contained = true;
+    if (!this.up || this.recovering) return;
+    this.recovering = true;
+    try {
+      const { min, max } = this.deps.retryMs ?? START_RETRY_MS;
+      if (Date.now() - this.upAt >= STABLE_MS) this.rebuilds = 0;
+      const wait = Math.min(min * 2 ** this.rebuilds, max);
+      this.rebuilds++;
+      this.rebuildWaits.push(wait);
+      this.up = false;
+      this.deps.log(`start: rebuilding after a contained error, in ${seconds(wait)} s`);
+      await this.sleep(wait);
+      if (this.stopped) return;
+      await this.stopRunner();
+      this.tries = 0;
+      await this.run();
+    } finally {
+      this.recovering = false;
+    }
+  }
+  /** Stops the retries and the agent. Never rejects. */
+  async stop() {
+    this.stopped = true;
+    this.wakeSleep?.();
+    await this.stopRunner();
+  }
+  sleep(ms) {
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      this.wakeSleep = () => (clearTimeout(t), resolve());
+    });
+  }
+  async stopRunner() {
+    const r = this.runner;
+    this.runner = void 0;
+    if (!r) return;
+    try {
+      await r.stop();
+    } catch (err) {
+      this.deps.log(`start: agent did not stop cleanly (${describeBug(err)})`);
+    }
+  }
+  /** Reads the options and the identity. Never throws. */
+  plan() {
+    const reasons = [];
+    let config;
+    try {
+      config = this.deps.readOptions();
+    } catch (err) {
+      return { reasons: [`options: ${message(err)}`] };
+    }
+    if (config.hubId === UNPROVISIONED) return { config, reasons };
+    try {
+      return {
+        config,
+        identity: this.deps.loadIdentity(config.hubId, config.deviceCertificate),
+        reasons
+      };
+    } catch (err) {
+      reasons.push(`identity: ${message(err)}`);
+      return { config, reasons };
+    }
+  }
+  /** Builds and starts the agent from a plan. Never throws; sets the reasons. */
+  async build(plan) {
+    const log2 = this.deps.log;
+    this.contained = false;
+    this.planReasons = [...plan.reasons];
+    this.buildReasons = [];
+    const config = plan.config;
+    if (!config) return;
+    describeStart(config, plan.identity, log2);
+    let cloud;
+    if (config.cloudLink !== "device-broker" || !config.cloudEndpoint) {
+      log2("cloud: no cloud_endpoint set; reporting to this log only");
+      cloud = this.deps.logLink();
+    } else if (plan.identity?.status !== "ready") {
+      log2("cloud: cloud_endpoint is set but the identity is not ready; reporting to this log only");
+      cloud = this.deps.logLink();
+    } else {
+      try {
+        cloud = this.deps.brokerLink(config, plan.identity);
+      } catch (err) {
+        this.buildReasons.push(`cloud: link not built (${describeBug(err)})`);
+        log2(`cloud: link not built (${describeBug(err)}); reporting to this log only`);
+        cloud = this.deps.logLink();
+      }
+    }
+    let runner;
+    try {
+      runner = this.deps.agent(config, cloud);
+      this.runner = runner;
+      await runner.start();
+    } catch (err) {
+      this.buildReasons.push(`agent: not started (${describeBug(err)})`);
+      await this.stopRunner();
+      if (!runner)
+        await Promise.resolve().then(() => cloud.close()).catch(() => {
+        });
+    }
   }
 };
+function same(a, b) {
+  return a.length === b.length && a.every((r, i) => r === b[i]);
+}
+var seconds = (ms) => Math.round(ms / 1e3);
+function describeStart(config, identity, log2) {
+  if (config.hubId === UNPROVISIONED) {
+    log2("identity: no hub_id set; no key made (test install)");
+  } else if (identity) {
+    log2(
+      `identity: key ${shortFingerprint(identity.keyFingerprint)} (sha256 ${identity.keyFingerprint})`
+    );
+    if (identity.status === "ready") log2(`identity: ready for ${identity.hubId}`);
+    else {
+      log2(
+        `identity: ${identity.created ? "made a new key" : "key exists"}; no device_certificate yet`
+      );
+      log2(
+        `identity: register this request for ${identity.hubId}, then paste the certificate into the options`
+      );
+      for (const line of identity.csrPem.trimEnd().split("\n")) log2(`csr: ${line}`);
+    }
+  }
+  log2(`actions: ${config.allowActions ? "on (allow_actions)" : "off"}`);
+  const onOff = (on, option) => on ? `on (${option})` : "off";
+  const context = onOff(config.contextOn, "home_context");
+  const wide = onOff(config.wideContextOn, "bench_wide_context");
+  const entityActions = onOff(config.entityActOn, "home_actions");
+  const devicesList = onOff(config.devicesListOn, "home_devices_list");
+  log2(
+    `context: ${context}; wide: ${wide}; entity actions: ${entityActions}; devices list: ${devicesList}`
+  );
+  log2(`report every ${config.reportEveryMinutes} min`);
+}
+function installSafetyNet(proc, log2, onContained = () => {
+}) {
+  const seen = { count: 0 };
+  const contain = (what, err) => {
+    seen.count++;
+    log2(`contained: ${what} ${describeBug(err)}; the App stays up`);
+    try {
+      onContained();
+    } catch {
+    }
+  };
+  proc.on("uncaughtException", (err) => contain("uncaught", err));
+  proc.on("unhandledRejection", (reason) => contain("unhandled rejection", reason));
+  return seen;
+}
 
 // src/main.ts
 var LINK_DIR = "/data/link";
 var log = (msg) => console.log(`${(/* @__PURE__ */ new Date()).toISOString()} ${msg}`);
-function options() {
-  try {
-    return readOptions();
-  } catch (err) {
-    log(`options: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
-  }
-}
-var config = options();
-var identity;
-if (config.hubId === UNPROVISIONED) {
-  log("identity: no hub_id set; no key made (test install)");
-} else {
-  try {
-    const id = loadIdentity(IDENTITY_DIR, config.hubId, config.deviceCertificate);
-    identity = id;
-    log(`identity: key ${shortFingerprint(id.keyFingerprint)} (sha256 ${id.keyFingerprint})`);
-    if (id.status === "ready") log(`identity: ready for ${id.hubId}`);
-    else {
-      log(`identity: ${id.created ? "made a new key" : "key exists"}; no device_certificate yet`);
-      log(
-        `identity: register this request for ${id.hubId}, then paste the certificate into the options`
-      );
-      for (const line of id.csrPem.trimEnd().split("\n")) log(`csr: ${line}`);
-    }
-  } catch (err) {
-    log(`identity: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-log(`actions: ${config.allowActions ? "on (allow_actions)" : "off"}`);
-var onOff = (on, option) => on ? `on (${option})` : "off";
-var context = onOff(config.contextOn, "home_context");
-var wide = onOff(config.wideContextOn, "bench_wide_context");
-var entityActions = onOff(config.entityActOn, "home_actions");
-var devicesList = onOff(config.devicesListOn, "home_devices_list");
-log(
-  `context: ${context}; wide: ${wide}; entity actions: ${entityActions}; devices list: ${devicesList}`
-);
-log(`report every ${config.reportEveryMinutes} min`);
-function cloudLink() {
-  if (config.cloudLink !== "device-broker" || !config.cloudEndpoint) {
-    log("cloud: no cloud_endpoint set; reporting to this log only");
-    return new LogCloudLink(log);
-  }
-  if (identity?.status !== "ready") {
-    log("cloud: cloud_endpoint is set but the identity is not ready; reporting to this log only");
-    return new LogCloudLink(log);
-  }
-  return new DeviceBrokerLink({
+installSafetyNet(process, log, () => void start.recover());
+var start = new AppStart({
+  readOptions: () => readOptions(),
+  loadIdentity: (hubId, certificate) => loadIdentity(IDENTITY_DIR, hubId, certificate),
+  // The key stays in IDENTITY_DIR: the link reads it there at each connect and hands it to
+  // TLS only.
+  brokerLink: (config, identity) => new DeviceBrokerLink({
     hubId: identity.hubId,
     host: config.cloudEndpoint,
     identityDir: IDENTITY_DIR,
@@ -4770,33 +5731,28 @@ function cloudLink() {
     entityActOn: config.entityActOn,
     devicesListOn: config.devicesListOn,
     reportEveryS: config.reportEveryMinutes * 60
-  });
-}
-var cloud = cloudLink();
-var agent = new Agent({
-  hubId: config.hubId,
-  core: new CoreAdapter({ env: process.env, log }),
-  supervisor: new SupervisorClient(process.env),
-  cloud,
-  unlistedPath: config.unlistedSafetySensors,
-  actionsOn: config.allowActions,
-  contextOn: config.contextOn,
-  entityActOn: config.entityActOn,
-  // Only the real link answers commands; its one rule decides the wide read.
-  wideOn: () => cloud instanceof DeviceBrokerLink && cloud.wideNow(),
-  shadowEveryMs: config.reportEveryMinutes * 6e4,
+  }),
+  logLink: () => new LogCloudLink(log),
+  agent: (config, cloud) => new Agent({
+    hubId: config.hubId,
+    core: new CoreAdapter({ env: process.env, log }),
+    supervisor: new SupervisorClient(process.env),
+    cloud,
+    unlistedPath: config.unlistedSafetySensors,
+    actionsOn: config.allowActions,
+    contextOn: config.contextOn,
+    entityActOn: config.entityActOn,
+    // Only the real link answers commands; its one rule decides the wide read.
+    wideOn: () => cloud instanceof DeviceBrokerLink && cloud.wideNow(),
+    shadowEveryMs: config.reportEveryMinutes * 6e4,
+    log
+  }),
   log
 });
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {
     log(`received ${signal}, stopping`);
-    agent.stop().then(
-      () => process.exit(0),
-      () => process.exit(1)
-    );
+    void start.stop().finally(() => process.exit(0));
   });
 }
-agent.start().catch((err) => {
-  log(`fatal: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+void start.run();
